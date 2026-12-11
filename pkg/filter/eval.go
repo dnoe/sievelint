@@ -247,15 +247,21 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 	op := strings.ToLower(strings.TrimSpace(e.Op))
 	switch op {
 	case "eq":
-		node.op = opEq
-		if e.Value == nil && e.Pattern == "" {
+		if e.Value == nil {
 			return nil, fmt.Errorf("op eq requires value (use is_null for null check)")
 		}
+		if err := validateScalarConstant(e.Value); err != nil {
+			return nil, fmt.Errorf("op eq invalid value: %w", err)
+		}
+		node.op = opEq
 	case "neq":
-		node.op = opNeq
-		if e.Value == nil && e.Pattern == "" {
+		if e.Value == nil {
 			return nil, fmt.Errorf("op neq requires value (use not_null for non-null check)")
 		}
+		if err := validateScalarConstant(e.Value); err != nil {
+			return nil, fmt.Errorf("op neq invalid value: %w", err)
+		}
+		node.op = opNeq
 	case "ieq":
 		sv, ok := e.Value.(string)
 		if !ok {

@@ -77,18 +77,56 @@ Usage:
   sievelint lint        --rules <file|-> [--mode filter_out|allow_only] [--json]
   sievelint eval        --rules <file> [--mode filter_out|allow_only] [--input <file|->] [--batch] [--header Key:Value ...] [--trace] [--json]
   sievelint dedupe-test --expr '$.po_number+$.vendor_id' [--input <file|->] [--json]
-  sievelint verify      --preset <sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify> --secret <s> --sig <hdr> [--max-age 5m] [--input <file|->]
-  sievelint sign        --preset <sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify> --secret <s> [--ts <unix>] [--input <file|->]
+  sievelint verify      --preset <sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify> [--secret <s> | --secret-file <f> | SIEVEHOOK_SECRET] --sig <hdr> [--max-age 5m] [--input <file|->]
+  sievelint sign        --preset <sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify> [--secret <s> | --secret-file <f> | SIEVEHOOK_SECRET] [--ts <unix>] [--input <file|->]
   sievelint mcp         Run offline JSON-RPC MCP server on stdio
   sievelint version     Print version
 `)
 }
 
+const maxInputBytes = 4 << 20
+
 func readInput(path string, in io.Reader) ([]byte, error) {
+	var r io.Reader
 	if path == "" || path == "-" {
-		return io.ReadAll(io.LimitReader(in, 4<<20))
+		r = in
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		r = f
 	}
-	return os.ReadFile(path)
+	b, err := io.ReadAll(io.LimitReader(r, maxInputBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxInputBytes {
+		return nil, fmt.Errorf("input exceeds maximum allowed %d bytes", maxInputBytes)
+	}
+	return b, nil
+}
+
+func resolveSecret(flagVal, secretFile string) (string, error) {
+	if p := strings.TrimSpace(secretFile); p != "" {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("read secret file: %w", err)
+		}
+		s := strings.TrimSpace(string(b))
+		if s == "" {
+			return "", fmt.Errorf("secret file %q is empty", p)
+		}
+		return s, nil
+	}
+	if s := strings.TrimSpace(flagVal); s != "" {
+		return s, nil
+	}
+	if s := strings.TrimSpace(os.Getenv("SIEVEHOOK_SECRET")); s != "" {
+		return s, nil
+	}
+	return "", fmt.Errorf("secret is required (--secret, --secret-file, or SIEVEHOOK_SECRET)")
 }
 
 func runLint(args []string, in io.Reader, out, errOut io.Writer) int {
@@ -212,13 +250,12 @@ func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 		}
 	}
 
-	rawInput, err := readInput(*inputPath, in)
-	if err != nil {
-		fmt.Fprintf(errOut, "read input failed: %v\n", err)
-		return 1
-	}
-
 	if !*batch {
+		rawInput, err := readInput(*inputPath, in)
+		if err != nil {
+			fmt.Fprintf(errOut, "read input failed: %v\n", err)
+			return 1
+		}
 		doc, err := jsonpath.DecodeStrict(rawInput)
 		if err != nil {
 			fmt.Fprintf(errOut, "invalid JSON payload: %v\n", err)
@@ -242,12 +279,23 @@ func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 0
 	}
 
+	batchReader := in
+	if *inputPath != "" && *inputPath != "-" {
+		f, err := os.Open(*inputPath)
+		if err != nil {
+			fmt.Fprintf(errOut, "read input failed: %v\n", err)
+			return 1
+		}
+		defer f.Close()
+		batchReader = f
+	}
+
 	var results []filter.EvalResult
 	forwarded := 0
 	dropped := 0
 	lineNum := 0
-	sc := bufio.NewScanner(bytes.NewReader(rawInput))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	sc := bufio.NewScanner(batchReader)
+	sc.Buffer(make([]byte, 0, 64*1024), maxInputBytes)
 	for sc.Scan() {
 		lineNum++
 		line := bytes.TrimSpace(sc.Bytes())
@@ -361,15 +409,21 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	preset := fs.String("preset", sig.PresetSieveHook, "Signature preset: sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify")
-	secret := fs.String("secret", "", "Webhook HMAC secret")
+	secretFlag := fs.String("secret", "", "Webhook HMAC secret")
+	secretFile := fs.String("secret-file", "", "Path to file containing webhook HMAC secret")
 	sigHeader := fs.String("sig", "", "Signature header value")
-	maxAge := fs.Duration("max-age", 0, "Max timestamp age (0 disables age check)")
+	maxAge := fs.Duration("max-age", 300*time.Second, "Max timestamp age (0 disables age check)")
 	inputPath := fs.String("input", "-", "Path to raw payload body (or - for stdin)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if strings.TrimSpace(*secret) == "" || strings.TrimSpace(*sigHeader) == "" {
-		fmt.Fprintln(errOut, "--secret and --sig are required")
+	secret, err := resolveSecret(*secretFlag, *secretFile)
+	if err != nil {
+		fmt.Fprintln(errOut, err)
+		return 2
+	}
+	if strings.TrimSpace(*sigHeader) == "" {
+		fmt.Fprintln(errOut, "--sig is required")
 		return 2
 	}
 	body, err := readInput(*inputPath, in)
@@ -377,7 +431,7 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "read input failed: %v\n", err)
 		return 1
 	}
-	if err := sig.VerifyHeader(*preset, *secret, *sigHeader, body, time.Now(), *maxAge); err != nil {
+	if err := sig.VerifyHeader(*preset, secret, *sigHeader, body, time.Now(), *maxAge); err != nil {
 		fmt.Fprintf(errOut, "verification failed: %v\n", err)
 		return 1
 	}
@@ -389,14 +443,16 @@ func runSign(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	preset := fs.String("preset", sig.PresetSieveHook, "Signature preset: sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify")
-	secret := fs.String("secret", "", "Webhook HMAC secret")
+	secretFlag := fs.String("secret", "", "Webhook HMAC secret")
+	secretFile := fs.String("secret-file", "", "Path to file containing webhook HMAC secret")
 	ts := fs.Int64("ts", 0, "Unix timestamp override (0 = now)")
 	inputPath := fs.String("input", "-", "Path to raw payload body (or - for stdin)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if strings.TrimSpace(*secret) == "" {
-		fmt.Fprintln(errOut, "--secret is required")
+	secret, err := resolveSecret(*secretFlag, *secretFile)
+	if err != nil {
+		fmt.Fprintln(errOut, err)
 		return 2
 	}
 	body, err := readInput(*inputPath, in)
@@ -408,7 +464,7 @@ func runSign(args []string, in io.Reader, out, errOut io.Writer) int {
 	if nowUnix == 0 {
 		nowUnix = time.Now().Unix()
 	}
-	hdr, val, err := sig.SignHeader(*preset, *secret, nowUnix, body)
+	hdr, val, err := sig.SignHeader(*preset, secret, nowUnix, body)
 	if err != nil {
 		fmt.Fprintf(errOut, "sign failed: %v\n", err)
 		return 1

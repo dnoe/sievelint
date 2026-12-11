@@ -37,3 +37,37 @@ func TestValidateAndErrors(t *testing.T) {
 		t.Fatal("expected max depth error")
 	}
 }
+
+func TestCompositeDelimiterCollisionResistance(t *testing.T) {
+	k1, err := Extract("$.a+$.b", []byte("{\"a\":\"x\\u001fy\",\"b\":\"z\"}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := Extract("$.a+$.b", []byte("{\"a\":\"x\",\"b\":\"y\\u001fz\"}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if HashKey(k1) == HashKey(k2) {
+		t.Fatalf("expected distinct composite hashes for 0x1f-containing inputs, both=%s", HashKey(k1))
+	}
+
+	c1, err := Extract("$.a+$.b", []byte(`{"a":"x:y","b":"z"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Extract("$.a+$.b", []byte(`{"a":"x","b":"y:z"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1 := SanitizeHeaderDedupeKey(c1)
+	h2 := SanitizeHeaderDedupeKey(c2)
+	if h1 == h2 {
+		t.Fatalf("expected distinct header keys for colon inputs, both=%q", h1)
+	}
+	if h1 != "x%3Ay:z" || h2 != "x:y%3Az" {
+		t.Fatalf("unexpected escaped composite headers: h1=%q h2=%q", h1, h2)
+	}
+	if single, err := Extract("$.id", []byte(`{"id":"urn:uuid:123"}`)); err != nil || SanitizeHeaderDedupeKey(single) != "urn:uuid:123" {
+		t.Fatalf("expected single-term key preserved, got %q err=%v", single, err)
+	}
+}

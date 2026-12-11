@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLintAndEvalCLI(t *testing.T) {
@@ -92,7 +94,44 @@ func TestDedupeSignVerifyVersion(t *testing.T) {
 	sigVal := strings.TrimSpace(strings.TrimPrefix(hdrLine, "X-SieveHook-Signature:"))
 
 	out.Reset()
-	if code := run([]string{"verify", "--preset", "sievehook", "--secret", "s3cr3t", "--sig", sigVal}, strings.NewReader(payload), &out, &errOut); code != 0 {
-		t.Fatalf("verify failed code=%d err=%s", code, errOut.String())
+	if code := run([]string{"verify", "--preset", "sievehook", "--secret", "s3cr3t", "--sig", sigVal}, strings.NewReader(payload), &out, &errOut); code == 0 {
+		t.Fatalf("expected verify with default 300s max-age to reject stale signature, got code=0")
 	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"verify", "--preset", "sievehook", "--secret", "s3cr3t", "--sig", sigVal, "--max-age", "0"}, strings.NewReader(payload), &out, &errOut); code != 0 {
+		t.Fatalf("verify with --max-age 0 failed code=%d err=%s", code, errOut.String())
+	}
+
+	// Fresh signature + --secret-file + SIEVEHOOK_SECRET
+	secFile := filepath.Join(dirSafe(t), "secret.txt")
+	if err := os.WriteFile(secFile, []byte("s3cr3t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	freshTS := fmt.Sprintf("%d", time.Now().Unix())
+	if code := run([]string{"sign", "--preset", "sievehook", "--secret-file", secFile, "--ts", freshTS}, strings.NewReader(payload), &out, &errOut); code != 0 {
+		t.Fatalf("sign --secret-file failed code=%d err=%s", code, errOut.String())
+	}
+	freshSig := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out.String()), "X-SieveHook-Signature:"))
+	t.Setenv("SIEVEHOOK_SECRET", "s3cr3t")
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"verify", "--preset", "sievehook", "--sig", freshSig}, strings.NewReader(payload), &out, &errOut); code != 0 {
+		t.Fatalf("verify via SIEVEHOOK_SECRET failed code=%d err=%s", code, errOut.String())
+	}
+
+	// Over 4 MiB stdin must fail instead of silently truncating.
+	out.Reset()
+	errOut.Reset()
+	oversized := strings.Repeat("a", maxInputBytes+10)
+	if code := run([]string{"sign", "--preset", "sievehook", "--secret", "s3cr3t"}, strings.NewReader(oversized), &out, &errOut); code == 0 {
+		t.Fatalf("expected oversized stdin sign to fail instead of truncating")
+	}
+}
+
+func dirSafe(t *testing.T) string {
+	t.Helper()
+	return t.TempDir()
 }

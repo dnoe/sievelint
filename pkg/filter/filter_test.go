@@ -268,3 +268,18 @@ func TestGCSMetadataPredicates(t *testing.T) {
 		t.Fatalf("expected forward, got %+v", resOK)
 	}
 }
+
+func TestEqNeqScalarValidation(t *testing.T) {
+	badCases := []string{
+		`[{"id":"bad_arr","match":{"path":"$.v","op":"eq","value":[1]}}]`,
+		`[{"id":"bad_obj","match":{"path":"$.v","op":"neq","value":{"a":1}}}]`,
+		`[{"id":"bad_exp","match":{"path":"$.v","op":"neq","value":1e9999}}]`,
+		`[{"id":"bad_pat_eq","match":{"path":"$.v","op":"eq","pattern":"x"}}]`,
+		`[{"id":"bad_pat_neq","match":{"path":"$.v","op":"neq","pattern":"x"}}]`,
+	}
+	for _, raw := range badCases {
+		if _, err := CompileRulesJSON(ModeFilterOut, []byte(raw)); err == nil {
+			t.Fatalf("expected compile error for %s", raw)
+		}
+	}
+}

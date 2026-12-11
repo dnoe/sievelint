@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/textproto"
@@ -49,7 +50,7 @@ func Serve(in io.Reader, out io.Writer, version string) error {
 			_ = enc.Encode(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
 			continue
 		}
-		if len(req.ID) == 0 && strings.HasPrefix(req.Method, "notifications/") {
+		if len(bytes.TrimSpace(req.ID)) == 0 {
 			continue
 		}
 		resp := handle(req, version)
@@ -84,7 +85,7 @@ func handle(req rpcReq, version string) rpcResp {
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"rules": map[string]any{"type": "string", "description": "JSON array of filter rules."},
+								"rules": map[string]any{"type": []string{"string", "array"}, "description": "JSON array (or stringified JSON array) of filter rules."},
 								"mode":  map[string]any{"type": "string", "description": "Filter mode: filter_out (default) or allow_only."},
 							},
 							"required": []string{"rules"},
@@ -96,7 +97,7 @@ func handle(req rpcReq, version string) rpcResp {
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"rules":        map[string]any{"type": "string", "description": "JSON array of filter rules."},
+								"rules":        map[string]any{"type": []string{"string", "array"}, "description": "JSON array (or stringified JSON array) of filter rules."},
 								"mode":         map[string]any{"type": "string", "description": "Filter mode: filter_out (default) or allow_only."},
 								"payload":      map[string]any{"type": "string", "description": "Webhook JSON payload."},
 								"headers":      map[string]any{"type": "object", "description": "Optional HTTP headers map."},
@@ -123,10 +124,11 @@ func handle(req rpcReq, version string) rpcResp {
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"preset":    map[string]any{"type": "string"},
-								"secret":    map[string]any{"type": "string"},
-								"signature": map[string]any{"type": "string"},
-								"payload":   map[string]any{"type": "string"},
+								"preset":      map[string]any{"type": "string"},
+								"secret":      map[string]any{"type": "string"},
+								"signature":   map[string]any{"type": "string"},
+								"payload":     map[string]any{"type": "string"},
+								"max_age_sec": map[string]any{"type": "integer", "description": "Max signature age in seconds (default 300; set 0 to disable age check)."},
 							},
 							"required": []string{"secret", "signature", "payload"},
 						},
@@ -194,9 +196,16 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		if err != nil {
 			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
 		}
-		rules, err := filter.DecodeRulesJSON([]byte(str("rules")))
+		rulesRaw, err := extractRulesRaw(args["rules"])
 		if err != nil {
 			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
+		rules, err := filter.DecodeRulesJSON(rulesRaw)
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
+		if len(rules) == 0 {
+			return reply(map[string]any{"valid": false, "error": "at least one rule is required"}, true)
 		}
 		prog, err := filter.Compile(mode, rules)
 		if err != nil {
@@ -214,11 +223,25 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
 		}
-		prog, err := filter.CompileRulesJSON(mode, []byte(str("rules")))
+		rulesRaw, err := extractRulesRaw(args["rules"])
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
 		}
-		payloadBytes := []byte(str("payload"))
+		rules, err := filter.DecodeRulesJSON(rulesRaw)
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
+		if len(rules) == 0 {
+			return reply(map[string]any{"error": "at least one rule is required"}, true)
+		}
+		prog, err := filter.Compile(mode, rules)
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
+		payloadBytes, err := extractPayloadBytes(args["payload"])
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
 		doc, err := jsonpath.DecodeStrict(payloadBytes)
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
@@ -280,7 +303,15 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		}, false)
 
 	case "verify_signature":
-		err := sig.VerifyHeader(str("preset"), str("secret"), str("signature"), []byte(str("payload")), time.Now(), 0)
+		maxAge := 300 * time.Second
+		if rawMaxAge, exists := args["max_age_sec"]; exists && rawMaxAge != nil {
+			secs, err := parseNonNegInt64Arg(rawMaxAge)
+			if err != nil {
+				return reply(map[string]any{"valid": false, "error": "invalid max_age_sec: " + err.Error()}, true)
+			}
+			maxAge = time.Duration(secs) * time.Second
+		}
+		err := sig.VerifyHeader(str("preset"), str("secret"), str("signature"), []byte(str("payload")), time.Now(), maxAge)
 		if err != nil {
 			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
 		}
@@ -295,5 +326,68 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 
 	default:
 		return rpcResp{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "unknown tool"}}
+	}
+}
+
+func extractRulesRaw(v any) ([]byte, error) {
+	switch x := v.(type) {
+	case nil:
+		return nil, fmt.Errorf("rules is required")
+	case string:
+		if strings.TrimSpace(x) == "" {
+			return nil, fmt.Errorf("rules is required")
+		}
+		return []byte(x), nil
+	case []any, map[string]any:
+		raw, err := json.Marshal(x)
+		if err != nil {
+			return nil, fmt.Errorf("encode rules: %w", err)
+		}
+		return raw, nil
+	default:
+		return nil, fmt.Errorf("rules must be a JSON array or stringified JSON array")
+	}
+}
+
+func extractPayloadBytes(v any) ([]byte, error) {
+	switch x := v.(type) {
+	case nil:
+		return nil, fmt.Errorf("payload is required")
+	case string:
+		if strings.TrimSpace(x) == "" {
+			return nil, fmt.Errorf("payload is required")
+		}
+		return []byte(x), nil
+	case map[string]any, []any:
+		raw, err := json.Marshal(x)
+		if err != nil {
+			return nil, fmt.Errorf("encode payload: %w", err)
+		}
+		return raw, nil
+	default:
+		return nil, fmt.Errorf("payload must be a JSON string or object")
+	}
+}
+
+func parseNonNegInt64Arg(v any) (int64, error) {
+	switch x := v.(type) {
+	case json.Number:
+		n, err := x.Int64()
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("must be a non-negative integer")
+		}
+		return n, nil
+	case int:
+		if x < 0 {
+			return 0, fmt.Errorf("must be a non-negative integer")
+		}
+		return int64(x), nil
+	case int64:
+		if x < 0 {
+			return 0, fmt.Errorf("must be a non-negative integer")
+		}
+		return x, nil
+	default:
+		return 0, fmt.Errorf("must be a non-negative integer")
 	}
 }

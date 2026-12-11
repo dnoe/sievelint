@@ -180,7 +180,12 @@ func ExtractDoc(expr string, doc any) (string, error) {
 		}
 		vals = append(vals, s)
 	}
-	joined := strings.Join(vals, "\x1f")
+	var joined string
+	if len(vals) == 1 {
+		joined = vals[0]
+	} else {
+		joined = encodeCompositeValues(vals)
+	}
 	if len(joined) > MaxValueLen {
 		sum := sha256.Sum256([]byte(joined))
 		return "sha256:" + hex.EncodeToString(sum[:]), nil
@@ -312,12 +317,82 @@ func canonicalScalar(v any) (string, error) {
 	}
 }
 
-// SanitizeHeaderDedupeKey normalizes composite 0x1f separators to ':' and strips control bytes for X-Hook-Dedupe-Key.
-func SanitizeHeaderDedupeKey(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\x1f' {
-			return ':'
+func encodeCompositeValues(vals []string) string {
+	var b strings.Builder
+	b.WriteByte('\x1f')
+	for _, v := range vals {
+		b.WriteString(strconv.Itoa(len(v)))
+		b.WriteByte(':')
+		b.WriteString(v)
+	}
+	return b.String()
+}
+
+func decodeLengthPrefixedComposite(s string) ([]string, bool) {
+	if !strings.HasPrefix(s, "\x1f") || len(s) < 3 {
+		return nil, false
+	}
+	rest := s[1:]
+	var parts []string
+	for len(rest) > 0 {
+		colon := strings.IndexByte(rest, ':')
+		if colon <= 0 {
+			return nil, false
 		}
+		n, err := strconv.Atoi(rest[:colon])
+		if err != nil || n < 0 {
+			return nil, false
+		}
+		rest = rest[colon+1:]
+		if len(rest) < n {
+			return nil, false
+		}
+		parts = append(parts, rest[:n])
+		rest = rest[n:]
+	}
+	if len(parts) < 2 {
+		return nil, false
+	}
+	return parts, true
+}
+
+func sanitizeCompositePart(part string) string {
+	var b strings.Builder
+	b.Grow(len(part))
+	for _, r := range part {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		switch r {
+		case '%':
+			b.WriteString("%25")
+		case ':':
+			b.WriteString("%3A")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// SanitizeHeaderDedupeKey formats single or composite dedupe keys safely for X-Hook-Dedupe-Key.
+func SanitizeHeaderDedupeKey(s string) string {
+	if parts, ok := decodeLengthPrefixedComposite(s); ok {
+		clean := make([]string, len(parts))
+		for i, p := range parts {
+			clean[i] = sanitizeCompositePart(p)
+		}
+		return strings.Join(clean, ":")
+	}
+	if strings.ContainsRune(s, '\x1f') {
+		rawParts := strings.Split(s, "\x1f")
+		clean := make([]string, len(rawParts))
+		for i, p := range rawParts {
+			clean[i] = sanitizeCompositePart(p)
+		}
+		return strings.Join(clean, ":")
+	}
+	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}

@@ -37,4 +37,15 @@ func TestSignAndVerifyPresets(t *testing.T) {
 	if err := VerifyHeader(PresetSieveHook, secret, expiredSig, body, now, 5*time.Minute); err == nil {
 		t.Fatal("expected expired signature error")
 	}
+
+	// Non-positive timestamps (0 or negative) must fail closed even when maxAge == 0.
+	for _, badTS := range []int64{0, -1, -9223372036854775808} {
+		_, badSig, err := SignHeader(PresetSieveHook, secret, badTS, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyHeader(PresetSieveHook, secret, badSig, body, now, 0); err == nil {
+			t.Fatalf("expected VerifyHeader to reject non-positive ts=%d", badTS)
+		}
+	}
 }
