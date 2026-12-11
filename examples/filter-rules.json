@@ -1,0 +1,20 @@
+[
+  {
+    "id": "drop-zero-orders",
+    "name": "Drop $0 orders",
+    "match": {
+      "path": "$.amount",
+      "op": "eq",
+      "value": 0.00
+    }
+  },
+  {
+    "id": "drop-tiny-gcs-objects",
+    "name": "Drop tiny GCS blobs",
+    "match": {
+      "path": "$gcs.size",
+      "op": "lt",
+      "value": 100
+    }
+  }
+]
