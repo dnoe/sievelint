@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/textproto"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,10 +48,23 @@ func Serve(in io.Reader, out io.Writer, version string) error {
 		}
 		var req rpcReq
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+			_ = enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
 			continue
 		}
-		if len(bytes.TrimSpace(req.ID)) == 0 {
+		trimmedID := bytes.TrimSpace(req.ID)
+		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+			respID := json.RawMessage("null")
+			if isValidRPCID(trimmedID) {
+				respID = trimmedID
+			}
+			_ = enc.Encode(rpcResp{JSONRPC: "2.0", ID: respID, Error: &rpcError{Code: -32600, Message: "invalid request"}})
+			continue
+		}
+		if len(trimmedID) == 0 {
+			continue
+		}
+		if bytes.Equal(trimmedID, []byte("null")) || !isValidRPCID(trimmedID) {
+			_ = enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request"}})
 			continue
 		}
 		resp := handle(req, version)
@@ -63,6 +77,12 @@ func Serve(in io.Reader, out io.Writer, version string) error {
 
 func handle(req rpcReq, version string) rpcResp {
 	switch req.Method {
+	case "ping":
+		return rpcResp{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  json.RawMessage("{}"),
+		}
 	case "initialize":
 		return rpcResp{
 			JSONRPC: "2.0",
@@ -255,16 +275,15 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 			}
 		}
 		ct := hdrs.Get("Content-Type")
-		if ct == "" {
-			ct = "application/json"
-		}
 		var gcsMeta *filter.GCSMetadata
 		if rawGCS, ok := args["gcs_metadata"].(map[string]any); ok {
 			gm := &filter.GCSMetadata{}
-			if sz, ok := rawGCS["size"].(json.Number); ok {
-				if n, err := sz.Int64(); err == nil {
-					gm.Size = n
+			if rawSize, exists := rawGCS["size"]; exists && rawSize != nil {
+				n, err := parseNonNegInt64OrStringArg(rawSize)
+				if err != nil {
+					return reply(map[string]any{"error": "invalid gcs_metadata.size: " + err.Error()}, true)
 				}
+				gm.Size = n
 			}
 			if v, ok := rawGCS["content_type"].(string); ok {
 				gm.ContentType = v
@@ -367,6 +386,40 @@ func extractPayloadBytes(v any) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("payload must be a JSON string or object")
 	}
+}
+
+func parseNonNegInt64OrStringArg(v any) (int64, error) {
+	if s, ok := v.(string); ok {
+		n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("must be a non-negative integer")
+		}
+		return n, nil
+	}
+	return parseNonNegInt64Arg(v)
+}
+
+func isValidRPCID(raw []byte) bool {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return true
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if _, ok := tok.(json.Number); !ok {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return true
 }
 
 func parseNonNegInt64Arg(v any) (int64, error) {

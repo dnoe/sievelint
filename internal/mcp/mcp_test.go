@@ -144,3 +144,57 @@ func TestMCPArrayRulesEmptyRejectionAndReplayDefault(t *testing.T) {
 		t.Fatalf("expected fresh signature to succeed, got isErr=%t txt=%s", isErr, txt)
 	}
 }
+
+func TestMCPJSONRPCComplianceAndGCSMetadata(t *testing.T) {
+	reqs := strings.Join([]string{
+		`{bad json`,
+		`{"jsonrpc":"1.0","id":1,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":2,"method":""}`,
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"eval_filter","arguments":{"rules":[{"id":"no-ct","match":{"path":"$meta.content_type","op":"missing"}}],"payload":"{\"ok\":true}"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"eval_filter","arguments":{"rules":[{"id":"big-gcs","match":{"path":"$gcs.size","op":"eq","value":1024}}],"payload":"{}","gcs_metadata":{"size":"1024"}}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"eval_filter","arguments":{"rules":[{"id":"big-gcs","match":{"path":"$gcs.size","op":"eq","value":1024}}],"payload":"{}","gcs_metadata":{"size":"-5"}}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := Serve(strings.NewReader(reqs), &out, "0.1.2"); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 8 {
+		t.Fatalf("expected 8 responses (notification skipped), got %d:\n%s", len(lines), out.String())
+	}
+
+	var r0, r1, r2, r3, r4 map[string]any
+	_ = json.Unmarshal([]byte(lines[0]), &r0)
+	if r0["id"] != nil || !strings.Contains(lines[0], `"id":null`) || int(r0["error"].(map[string]any)["code"].(float64)) != -32700 {
+		t.Fatalf("expected -32700 with id:null on parse error, got %s", lines[0])
+	}
+	_ = json.Unmarshal([]byte(lines[1]), &r1)
+	if int(r1["error"].(map[string]any)["code"].(float64)) != -32600 {
+		t.Fatalf("expected -32600 for jsonrpc 1.0, got %s", lines[1])
+	}
+	_ = json.Unmarshal([]byte(lines[2]), &r2)
+	if int(r2["error"].(map[string]any)["code"].(float64)) != -32600 {
+		t.Fatalf("expected -32600 for empty method, got %s", lines[2])
+	}
+	_ = json.Unmarshal([]byte(lines[3]), &r3)
+	if int(r3["error"].(map[string]any)["code"].(float64)) != -32600 {
+		t.Fatalf("expected -32600 for explicit id:null, got %s", lines[3])
+	}
+	_ = json.Unmarshal([]byte(lines[4]), &r4)
+	if !strings.Contains(lines[4], `"result":{}`) {
+		t.Fatalf("expected ping result:{}, got %s", lines[4])
+	}
+	if !strings.Contains(lines[5], `\"action\": \"drop\"`) {
+		t.Fatalf("expected missing $meta.content_type to drop when absent, got %s", lines[5])
+	}
+	if !strings.Contains(lines[6], `\"action\": \"drop\"`) {
+		t.Fatalf("expected string gcs_metadata.size=\"1024\" to match, got %s", lines[6])
+	}
+	if !strings.Contains(lines[7], `"isError":true`) {
+		t.Fatalf("expected negative gcs_metadata.size to return tool error, got %s", lines[7])
+	}
+}

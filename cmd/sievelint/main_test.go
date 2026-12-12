@@ -73,8 +73,20 @@ func TestLintAndEvalCLI(t *testing.T) {
 func TestDedupeSignVerifyVersion(t *testing.T) {
 	var out, errOut bytes.Buffer
 
-	if code := run([]string{"--version"}, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "sievelint") {
+	if code := run([]string{"--version"}, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "sievelint 0.1.2") {
 		t.Fatalf("version failed code=%d out=%s", code, out.String())
+	}
+
+	// Absent Content-Type must not fabricate "application/json".
+	dir := dirSafe(t)
+	ctRules := filepath.Join(dir, "ct.json")
+	if err := os.WriteFile(ctRules, []byte(`[{"id":"missing-ct","match":{"path":"$meta.content_type","op":"missing"}}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"eval", "--rules", ctRules, "--json"}, strings.NewReader(`{"ok":true}`), &out, &errOut); code != 0 || !strings.Contains(out.String(), `"action": "drop"`) {
+		t.Fatalf("expected missing $meta.content_type to drop when Content-Type absent, code=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
 
 	out.Reset()

@@ -362,16 +362,22 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 		node.op = opBetween
 		node.ratMin = rMin
 		node.ratMax = rMax
-	case "exists":
-		node.op = opExists
-	case "missing":
-		node.op = opMissing
-	case "is_null":
-		node.op = opIsNull
-	case "not_null":
-		node.op = opNotNull
-	case "is_empty":
-		node.op = opIsEmpty
+	case "exists", "missing", "is_null", "not_null", "is_empty":
+		if e.Value != nil || len(e.Values) > 0 || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op %s does not accept value, values, min, max, pattern, or sub_expr", op)
+		}
+		switch op {
+		case "exists":
+			node.op = opExists
+		case "missing":
+			node.op = opMissing
+		case "is_null":
+			node.op = opIsNull
+		case "not_null":
+			node.op = opNotNull
+		case "is_empty":
+			node.op = opIsEmpty
+		}
 	case "type_is":
 		sv, ok := e.Value.(string)
 		if !ok {
@@ -761,14 +767,11 @@ func resolveTarget(t compiledTarget, scope any, in EvalInput) (any, bool) {
 		if in.Headers == nil {
 			return nil, false
 		}
-		v := in.Headers.Get(t.header)
-		if v == "" {
-			// Check whether header is explicitly present with empty value vs absent.
-			if _, ok := in.Headers[textproto.CanonicalMIMEHeaderKey(t.header)]; !ok {
-				return nil, false
-			}
+		vals, ok := in.Headers[textproto.CanonicalMIMEHeaderKey(t.header)]
+		if !ok || len(vals) == 0 {
+			return nil, false
 		}
-		return v, true
+		return strings.Join(vals, ", "), true
 	case targetMetaPayloadBytes:
 		return json.Number(strconv.FormatInt(in.PayloadBytes, 10)), true
 	case targetMetaContentType:

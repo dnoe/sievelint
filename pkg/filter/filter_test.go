@@ -283,3 +283,50 @@ func TestEqNeqScalarValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestHardeningExp400UnknownFieldsUnaryAndMultiHeaders(t *testing.T) {
+	// maxDecimalExp = 400 accepts 1e400 and 1e-400, rejects 1e401.
+	res400 := evalJSON(t, ModeFilterOut, `[{"id":"exp400","match":{"path":"$.v","op":"gt","value":1e400}}]`, `{"v":2e400}`, nil)
+	if res400.Action != ActionDrop || res400.MatchedRuleID != "exp400" {
+		t.Fatalf("expected 2e400 > 1e400 drop, got %+v", res400)
+	}
+	resNeg400 := evalJSON(t, ModeFilterOut, `[{"id":"expneg400","match":{"path":"$.v","op":"lt","value":1e-400}}]`, `{"v":1e-401}`, nil)
+	if resNeg400.Action != ActionForward {
+		t.Fatalf("expected out-of-bounds payload 1e-401 to fail comparison cleanly, got %+v", resNeg400)
+	}
+	if _, err := CompileRulesJSON(ModeFilterOut, []byte(`[{"id":"exp401","match":{"path":"$.v","op":"gt","value":1e401}}]`)); err == nil {
+		t.Fatal("expected 1e401 compile error")
+	}
+
+	// Unknown JSON fields rejected by DisallowUnknownFields.
+	if _, err := CompileRulesJSON(ModeFilterOut, []byte(`[{"id":"u","bogus":true,"match":{"path":"$.a","op":"exists"}}]`)); err == nil {
+		t.Fatal("expected unknown rule field error")
+	}
+	if _, err := CompileRulesJSON(ModeFilterOut, []byte(`[{"id":"u","match":{"path":"$.a","op":"exists","bogus":1}}]`)); err == nil {
+		t.Fatal("expected unknown expr field error")
+	}
+
+	// Unary ops reject value, values, min, max, pattern, sub_expr.
+	unaryBad := []string{
+		`[{"id":"b1","match":{"path":"$.a","op":"exists","value":false}}]`,
+		`[{"id":"b2","match":{"path":"$.a","op":"missing","values":["x"]}}]`,
+		`[{"id":"b3","match":{"path":"$.a","op":"is_null","min":1}}]`,
+		`[{"id":"b4","match":{"path":"$.a","op":"not_null","max":2}}]`,
+		`[{"id":"b5","match":{"path":"$.a","op":"is_empty","pattern":"abc"}}]`,
+		`[{"id":"b6","match":{"path":"$.a","op":"exists","sub_expr":{"path":"$.b","op":"exists"}}}]`,
+	}
+	for _, raw := range unaryBad {
+		if _, err := CompileRulesJSON(ModeFilterOut, []byte(raw)); err == nil {
+			t.Fatalf("expected unary op validation error for %s", raw)
+		}
+	}
+
+	// Multi-value $header.* joins with ", ".
+	hdr := http.Header{}
+	hdr.Add("X-Forwarded-Tag", "alpha")
+	hdr.Add("X-Forwarded-Tag", "beta")
+	resHdr := evalJSON(t, ModeFilterOut, `[{"id":"mh","match":{"path":"$header.X-Forwarded-Tag","op":"eq","value":"alpha, beta"}}]`, `{}`, hdr)
+	if resHdr.Action != ActionDrop || resHdr.MatchedRuleID != "mh" {
+		t.Fatalf("expected multi-value header join drop, got %+v", resHdr)
+	}
+}

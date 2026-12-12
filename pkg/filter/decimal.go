@@ -11,7 +11,7 @@ import (
 
 const (
 	maxDecimalLen = 64
-	maxDecimalExp = 300
+	maxDecimalExp = 400
 )
 
 var ErrInvalidNumber = errors.New("invalid exact decimal value")

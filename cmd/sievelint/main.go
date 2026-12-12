@@ -19,7 +19,7 @@ import (
 )
 
 var (
-	version = "0.1.0"
+	version = "0.1.2"
 	commit  = "dev"
 )
 
@@ -232,9 +232,6 @@ func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 		httpHdrs.Add(strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]))
 	}
 	ct := httpHdrs.Get("Content-Type")
-	if ct == "" {
-		ct = "application/json"
-	}
 	var gcsMeta *filter.GCSMetadata
 	if *gcsSize >= 0 || *gcsCT != "" || *gcsCRC32C != "" || *gcsMD5 != "" || *gcsHash != "" {
 		sz := *gcsSize

@@ -125,6 +125,7 @@ func DecodeRulesJSON(raw []byte) ([]Rule, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
+	dec.DisallowUnknownFields()
 	var rules []Rule
 	if err := dec.Decode(&rules); err != nil {
 		return nil, fmt.Errorf("%w: invalid rules JSON: %v", ErrInvalidProgram, err)

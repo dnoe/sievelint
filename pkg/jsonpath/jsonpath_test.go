@@ -71,3 +71,65 @@ func TestCompositeDelimiterCollisionResistance(t *testing.T) {
 		t.Fatalf("expected single-term key preserved, got %q err=%v", single, err)
 	}
 }
+
+func TestHashBodyLexerCompositeAndDuplicateKeys(t *testing.T) {
+	body := []byte(`{"id":"1"}`)
+	hb := HashBody(body)
+	if len(hb) != 64 || hb == HashKey(string(body)) {
+		t.Fatalf("expected domain-separated 64-char HashBody, got %q vs HashKey %q", hb, HashKey(string(body)))
+	}
+
+	// Composite splitter keeps '+' inside quotes/brackets intact while splitting top-level '+'.
+	doc, err := DecodeStrict([]byte(`{"a+b":"val1","a]b":"val2","c'd":"val3","arr":["x","y"]}`))
+	if err != nil {
+		t.Fatalf("DecodeStrict: %v", err)
+	}
+	cc, err := CompileComposite(`$['a+b'] + $['a]b']`)
+	if err != nil {
+		t.Fatalf("CompileComposite failed: %v", err)
+	}
+	got, err := cc.ExtractDoc(doc)
+	if err != nil {
+		t.Fatalf("CompiledComposite.ExtractDoc failed: %v", err)
+	}
+	if hk := SanitizeHeaderDedupeKey(got); hk != "val1:val2" {
+		t.Fatalf("expected val1:val2, got %q", hk)
+	}
+
+	// Escaped quote inside bracket key.
+	if val, err := Extract(`$['c\'d']`, []byte(`{"c'd":"val3"}`)); err != nil || val != "val3" {
+		t.Fatalf("expected escaped quote key val3, got %q err=%v", val, err)
+	}
+	// Array index parses cleanly.
+	if val, err := Extract(`$.arr[ 1 ]`, []byte(`{"arr":["x","y"]}`)); err != nil || val != "y" {
+		t.Fatalf("expected array index y, got %q err=%v", val, err)
+	}
+
+	// Invalid bracket expressions (including RFC 9535 unions) must fail to compile.
+	for _, bad := range []string{
+		`$['a','b']`,
+		`$["a","b"]`,
+		`$[0,1]`,
+		`$[-1]`,
+		`$[+0]`,
+		`$[*]`,
+		`$['unclosed]`,
+	} {
+		if err := Validate(bad); err == nil {
+			t.Fatalf("expected Validate error for %s", bad)
+		}
+		if _, err := CompileSingle(bad, false); err == nil {
+			t.Fatalf("expected CompileSingle error for %s", bad)
+		}
+	}
+
+	// Duplicate JSON object keys rejected at top-level and nested objects.
+	for _, dupJSON := range []string{
+		`{"a":1,"a":2}`,
+		`{"nested":{"k":"v1","k":"v2"}}`,
+	} {
+		if _, err := DecodeStrict([]byte(dupJSON)); err == nil || !strings.Contains(err.Error(), "duplicate JSON object key") {
+			t.Fatalf("expected duplicate JSON object key error for %s, got %v", dupJSON, err)
+		}
+	}
+}

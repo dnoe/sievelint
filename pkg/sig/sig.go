@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -147,19 +148,8 @@ func VerifyHeader(preset, secret, header string, body []byte, now time.Time, max
 // VerifyRequest extracts the appropriate header for preset and verifies the request body.
 func VerifyRequest(preset, secret string, h http.Header, body []byte, now time.Time, maxAge time.Duration) error {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
-	case "", PresetSieveHook:
-		return VerifyTimestamped(secret, h.Get("X-SieveHook-Signature"), body, now, maxAge)
-	case "hook", PresetHook:
-		sigVal := h.Get("X-Hook-Signature")
-		if sigVal == "" {
-			for k, vals := range h {
-				if strings.HasPrefix(strings.ToLower(k), "x-") && strings.HasSuffix(strings.ToLower(k), "hook-signature") && len(vals) > 0 {
-					sigVal = vals[0]
-					break
-				}
-			}
-		}
-		return VerifyTimestamped(secret, sigVal, body, now, maxAge)
+	case "", PresetSieveHook, "hook", PresetHook:
+		return VerifyTimestamped(secret, extractHookSignatureHeader(h), body, now, maxAge)
 	case "stripe", PresetStripe:
 		return VerifyTimestamped(secret, h.Get("Stripe-Signature"), body, now, maxAge)
 	case "github", PresetGitHub:
@@ -169,4 +159,28 @@ func VerifyRequest(preset, secret string, h http.Header, body []byte, now time.T
 	default:
 		return fmt.Errorf("unknown signature preset %q", preset)
 	}
+}
+
+func extractHookSignatureHeader(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	if sigVal := h.Get("X-Hook-Signature"); sigVal != "" {
+		return sigVal
+	}
+	if sigVal := h.Get("X-SieveHook-Signature"); sigVal != "" {
+		return sigVal
+	}
+	var keys []string
+	for k, vals := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-") && strings.HasSuffix(lk, "hook-signature") && len(vals) > 0 && vals[0] != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	if len(keys) > 0 {
+		return h[keys[0]][0]
+	}
+	return ""
 }

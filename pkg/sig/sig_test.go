@@ -48,4 +48,32 @@ func TestSignAndVerifyPresets(t *testing.T) {
 			t.Fatalf("expected VerifyHeader to reject non-positive ts=%d", badTS)
 		}
 	}
+
+	// Deterministic header selection across sorted x-*hook-signature headers and cross-header parity.
+	_, validSig, _ := SignHeader(PresetSieveHook, secret, now.Unix(), body)
+	_, badHookSig, _ := SignHeader(PresetSieveHook, "wrong_secret", now.Unix(), body)
+
+	for i := 0; i < 20; i++ {
+		h := http.Header{}
+		h.Set("X-Zzz-Hook-Signature", validSig)
+		h.Set("X-Aaa-Hook-Signature", badHookSig)
+		if err := VerifyRequest(PresetHook, secret, h, body, now, 5*time.Minute); err == nil {
+			t.Fatalf("iter %d: expected deterministic failure picking sorted X-Aaa-Hook-Signature", i)
+		}
+
+		h2 := http.Header{}
+		h2.Set("X-Aaa-Hook-Signature", validSig)
+		h2.Set("X-Zzz-Hook-Signature", badHookSig)
+		if err := VerifyRequest(PresetSieveHook, secret, h2, body, now, 5*time.Minute); err != nil {
+			t.Fatalf("iter %d: expected deterministic pass picking sorted X-Aaa-Hook-Signature: %v", i, err)
+		}
+	}
+
+	// PresetSieveHook accepts X-Hook-Signature and PresetHook accepts X-SieveHook-Signature.
+	if err := VerifyRequest(PresetSieveHook, secret, http.Header{"X-Hook-Signature": []string{validSig}}, body, now, 5*time.Minute); err != nil {
+		t.Fatalf("PresetSieveHook should accept X-Hook-Signature: %v", err)
+	}
+	if err := VerifyRequest(PresetHook, secret, http.Header{"X-Sievehook-Signature": []string{validSig}}, body, now, 5*time.Minute); err != nil {
+		t.Fatalf("PresetHook should accept X-SieveHook-Signature: %v", err)
+	}
 }
