@@ -32,3 +32,9 @@ jobs:
         run: |
           go test -count=1 -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out
+
+      - name: Fuzz smoke checks
+        run: |
+          go test -run=^$ -fuzz="^FuzzJSONPathExtract$" -fuzztime=2s ./pkg/jsonpath
+          go test -run=^$ -fuzz="^FuzzSigVerifyAndRoundTrip$" -fuzztime=2s ./pkg/sig
+          go test -run=^$ -fuzz="^FuzzFilterCompileAndEval$" -fuzztime=2s ./pkg/filter
