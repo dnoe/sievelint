@@ -38,14 +38,21 @@ func TestSignAndVerifyPresets(t *testing.T) {
 		t.Fatal("expected expired signature error")
 	}
 
-	// Non-positive timestamps (0 or negative) must fail closed even when maxAge == 0.
-	for _, badTS := range []int64{0, -1, -9223372036854775808} {
-		_, badSig, err := SignHeader(PresetSieveHook, secret, badTS, body)
-		if err != nil {
-			t.Fatal(err)
+	// SignHeader rejects empty secret across all presets and non-positive timestamps for timestamped presets.
+	for _, preset := range []string{PresetSieveHook, PresetHook, PresetStripe, PresetGitHub, PresetShopify} {
+		if _, _, err := SignHeader(preset, "", now.Unix(), body); err == nil {
+			t.Fatalf("expected SignHeader(%s) to reject empty secret", preset)
 		}
-		if err := VerifyHeader(PresetSieveHook, secret, badSig, body, now, 0); err == nil {
-			t.Fatalf("expected VerifyHeader to reject non-positive ts=%d", badTS)
+	}
+	for _, preset := range []string{PresetSieveHook, PresetHook, PresetStripe} {
+		for _, badTS := range []int64{0, -1, -9223372036854775808} {
+			if _, _, err := SignHeader(preset, secret, badTS, body); err == nil {
+				t.Fatalf("expected SignHeader(%s) to reject non-positive ts=%d", preset, badTS)
+			}
+			badSig := SignTimestamped(secret, badTS, body)
+			if err := VerifyHeader(preset, secret, badSig, body, now, 0); err == nil {
+				t.Fatalf("expected VerifyHeader(%s) to reject non-positive ts=%d", preset, badTS)
+			}
 		}
 	}
 

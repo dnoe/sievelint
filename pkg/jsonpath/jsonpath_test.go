@@ -133,3 +133,67 @@ func TestHashBodyLexerCompositeAndDuplicateKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendCompositeAndNIT1022(t *testing.T) {
+	// AppendComposite combines single and existing composite keys collision-free.
+	single := AppendComposite("PO-42", "abc123")
+	if hk := SanitizeHeaderDedupeKey(single); hk != "PO-42:abc123" {
+		t.Fatalf("AppendComposite single header_key = %q, want PO-42:abc123", hk)
+	}
+	base, err := Extract("$.a+$.b", []byte(`{"a":"x","b":"y"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extended := AppendComposite(base, "hash99")
+	if hk := SanitizeHeaderDedupeKey(extended); hk != "x:y:hash99" {
+		t.Fatalf("AppendComposite composite header_key = %q, want x:y:hash99", hk)
+	}
+	// Oversized composite falls back to sha256: prefix.
+	big := AppendComposite(strings.Repeat("a", MaxValueLen), "extra")
+	if !strings.HasPrefix(big, "sha256:") || len(big) != len("sha256:")+64 {
+		t.Fatalf("expected sha256: fallback for oversized composite, got %q", big)
+	}
+
+	// Dot-notation rejects wildcards, composite '+', spaces, quotes, brackets, parens, operators.
+	for _, bad := range []string{
+		`$.*`,
+		`$.items.*.price`,
+		`$.data .id`,
+		`$.items].id`,
+		`$.items.length()`,
+		`$.user's + $.id`,
+		`$.0`,
+	} {
+		if err := Validate(bad); err == nil {
+			t.Fatalf("expected Validate error for %q", bad)
+		}
+	}
+	if _, err := CompileSingle(`$.tenant+$.event_id`, false); err == nil {
+		t.Fatal("expected CompileSingle error for composite '+' in dot-notation")
+	}
+
+	// Valid hyphenated dot-notation remains accepted.
+	if val, err := Extract(`$.event-id`, []byte(`{"event-id":"evt_1"}`)); err != nil || val != "evt_1" {
+		t.Fatalf("expected hyphenated dot field evt_1, got %q err=%v", val, err)
+	}
+
+	// UTF-16 surrogate pair decoding matches DecodeStrict's non-BMP UTF-8 key.
+	emojiPayload := []byte("{\"😀\":\"grin\"}")
+	if val, err := Extract(`$["\ud83d\ude00"]`, emojiPayload); err != nil || val != "grin" {
+		t.Fatalf("expected surrogate pair key match grin, got %q err=%v", val, err)
+	}
+
+	// Unpaired surrogates and invalid escapes must be rejected.
+	for _, badEsc := range []string{
+		`$["\ud800"]`,
+		`$["\ude00"]`,
+		`$["\ud83d\u0041"]`,
+		`$["\x"]`,
+		`$['a' + 'b']`,
+		`$['unclosed`,
+	} {
+		if err := Validate(badEsc); err == nil {
+			t.Fatalf("expected Validate error for %q", badEsc)
+		}
+	}
+}

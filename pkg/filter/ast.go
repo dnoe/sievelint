@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/dnoe/sievelint/pkg/jsonpath"
 )
 
 const (
@@ -118,10 +120,18 @@ func NormalizeMode(raw string) (string, error) {
 func DecodeRulesJSON(raw []byte) ([]Rule, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("%w: empty rules JSON (expected JSON array)", ErrInvalidProgram)
 	}
 	if len(trimmed) > MaxRulesJSONBytes {
 		return nil, fmt.Errorf("%w: rules JSON exceeds %d bytes", ErrInvalidProgram, MaxRulesJSONBytes)
+	}
+	// Validate strict JSON syntax, nesting depth, duplicate keys, and top-level array type.
+	doc, err := jsonpath.DecodeStrict(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid rules JSON: %v", ErrInvalidProgram, err)
+	}
+	if _, ok := doc.([]any); !ok {
+		return nil, fmt.Errorf("%w: rules JSON must be a JSON array", ErrInvalidProgram)
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
@@ -133,6 +143,9 @@ func DecodeRulesJSON(raw []byte) ([]Rule, error) {
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, fmt.Errorf("%w: trailing data in rules JSON", ErrInvalidProgram)
+	}
+	if rules == nil {
+		rules = []Rule{}
 	}
 	return rules, nil
 }

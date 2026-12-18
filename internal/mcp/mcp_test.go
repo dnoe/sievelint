@@ -128,8 +128,8 @@ func TestMCPArrayRulesEmptyRejectionAndReplayDefault(t *testing.T) {
 	if txt, isErr := parseTool(lines[1]); isErr || !strings.Contains(txt, `"action": "drop"`) {
 		t.Fatalf("native array eval_filter failed isErr=%t txt=%s", isErr, txt)
 	}
-	if _, isErr := parseTool(lines[2]); !isErr {
-		t.Fatalf("expected empty array rules to error")
+	if txt, isErr := parseTool(lines[2]); isErr || !strings.Contains(txt, `"rule_count": 0`) {
+		t.Fatalf("expected empty array rules to succeed with rule_count=0, got isErr=%t txt=%s", isErr, txt)
 	}
 	if _, isErr := parseTool(lines[3]); !isErr {
 		t.Fatalf("expected empty string rules to error")
@@ -196,5 +196,62 @@ func TestMCPJSONRPCComplianceAndGCSMetadata(t *testing.T) {
 	}
 	if !strings.Contains(lines[7], `"isError":true`) {
 		t.Fatalf("expected negative gcs_metadata.size to return tool error, got %s", lines[7])
+	}
+}
+
+func TestMCPRawPayloadHeadersGCSAndSignValidation(t *testing.T) {
+	reqs := strings.Join([]string{
+		// Duplicate keys in native object payload must be rejected (not collapsed by map[string]any).
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"eval_filter","arguments":{"rules":[{"id":"r","match":{"path":"$.amount","op":"eq","value":0}}],"payload":{"amount":100,"amount":0}}}}`,
+		// Exact $meta.payload_bytes preserved for native object payload (with whitespace: 21 bytes).
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval_filter","arguments":{"rules":[{"id":"sz","match":{"path":"$meta.payload_bytes","op":"eq","value":21}}],"payload":{ "a" : 1 , "b" : 2 }}}}`,
+		// Deterministic sorted headers + []string multi-value header support ("X-Tag" sorts before "x-tag").
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"eval_filter","arguments":{"rules":[{"id":"h","match":{"path":"$header.X-Tag","op":"eq","value":"b, c, a"}}],"payload":{},"headers":{"x-tag":"a","X-Tag":["b","c"]}}}}`,
+		// Invalid non-string header value errors.
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"eval_filter","arguments":{"rules":[],"payload":{},"headers":{"X-Num":123}}}}`,
+		// Omitting gcs_metadata.size does not fabricate $gcs.size == 0.
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"eval_filter","arguments":{"rules":[{"id":"sz0","match":{"path":"$gcs.size","op":"eq","value":0}}],"payload":{},"gcs_metadata":{"content_type":"text/csv"}}}}`,
+		// dedupe_test accepts native object payload and optional gcs_hash.
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"dedupe_test","arguments":{"expr":"$.po","payload":{"po":"PO-7"},"gcs_hash":"deadbeef"}}}`,
+		// sign_webhook rejects empty or omitted secret.
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sign_webhook","arguments":{"preset":"sievehook","secret":"","payload":"{}"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sign_webhook","arguments":{"preset":"sievehook","payload":"{}"}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := Serve(strings.NewReader(reqs), &out, "0.2.0"); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 8 {
+		t.Fatalf("expected 8 responses, got %d:\n%s", len(lines), out.String())
+	}
+	// 1: duplicate key rejected
+	if !strings.Contains(lines[0], `"isError":true`) || !strings.Contains(lines[0], "duplicate JSON object key") {
+		t.Fatalf("expected duplicate key error, got %s", lines[0])
+	}
+	// 2: exact payload_bytes preserved (21 bytes for `{ "a" : 1 , "b" : 2 }`).
+	if !strings.Contains(lines[1], `\"action\": \"drop\"`) {
+		t.Fatalf("expected exact $meta.payload_bytes drop, got %s", lines[1])
+	}
+	// 3: sorted multi-value header
+	if !strings.Contains(lines[2], `\"action\": \"drop\"`) {
+		t.Fatalf("expected sorted multi-value header drop, got %s", lines[2])
+	}
+	// 4: invalid non-string header
+	if !strings.Contains(lines[3], `"isError":true`) {
+		t.Fatalf("expected invalid header error, got %s", lines[3])
+	}
+	// 5: omitted gcs_metadata.size does not match eq 0
+	if !strings.Contains(lines[4], `\"action\": \"forward\"`) {
+		t.Fatalf("expected omitted gcs_metadata.size to forward, got %s", lines[4])
+	}
+	// 6: dedupe_test object payload + gcs_hash
+	if !strings.Contains(lines[5], `PO-7:deadbeef`) {
+		t.Fatalf("expected dedupe_test PO-7:deadbeef, got %s", lines[5])
+	}
+	// 7 & 8: sign_webhook rejects empty/omitted secret
+	if !strings.Contains(lines[6], `"isError":true`) || !strings.Contains(lines[7], `"isError":true`) {
+		t.Fatalf("expected sign_webhook empty/omitted secret errors, got:\n%s\n%s", lines[6], lines[7])
 	}
 }

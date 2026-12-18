@@ -330,3 +330,79 @@ func TestHardeningExp400UnknownFieldsUnaryAndMultiHeaders(t *testing.T) {
 		t.Fatalf("expected multi-value header join drop, got %+v", resHdr)
 	}
 }
+
+func TestStrictASTDecodeAndGCSSizeAbsent(t *testing.T) {
+	// Empty, whitespace-only, null, non-array, and duplicate-key rules JSON rejected.
+	for _, bad := range []string{
+		``,
+		`   `,
+		`null`,
+		`{}`,
+		`[{"id":"a","id":"b","match":{"path":"$.x","op":"exists"}}]`,
+		`[{"id":"a","match":{"path":"$.x","op":"eq","value":1,"value":2}}]`,
+	} {
+		if _, err := DecodeRulesJSON([]byte(bad)); err == nil {
+			t.Fatalf("expected DecodeRulesJSON error for %q", bad)
+		}
+	}
+
+	// Valid empty array [] compiles cleanly.
+	progEmpty, err := CompileRulesJSON(ModeFilterOut, []byte(`[]`))
+	if err != nil {
+		t.Fatalf("expected [] to compile cleanly, got %v", err)
+	}
+	if res := progEmpty.Evaluate(EvalInput{Doc: map[string]any{}}); res.Action != ActionForward {
+		t.Fatalf("expected forward on empty filter_out rules, got %+v", res)
+	}
+
+	// Conflicting operands and empty all/any siblings rejected.
+	badAST := []string{
+		`[{"id":"a","match":{"all":[]}}]`,
+		`[{"id":"a","match":{"any":[]}}]`,
+		`[{"id":"a","match":{"all":[],"path":"$.x","op":"exists"}}]`,
+		`[{"id":"a","match":{"all":[{"path":"$.x","op":"exists"}],"value":1}}]`,
+		`[{"id":"a","match":{"not":{"path":"$.x","op":"exists"},"pattern":"^a"}}]`,
+		`[{"id":"a","match":{"path":"$.v","op":"gt","value":10,"max":100}}]`,
+		`[{"id":"a","match":{"path":"$.v","op":"eq","value":"a","values":["a","b"]}}]`,
+		`[{"id":"a","match":{"path":"$.v","op":"in","values":["a"],"value":"a"}}]`,
+		`[{"id":"a","match":{"path":"$.v","op":"between","min":1,"max":2,"value":1}}]`,
+		`[{"id":"a","match":{"path":"$.s","op":"regex","pattern":"^a","value":"^b"}}]`,
+		`[{"id":"a","match":{"path":"$.arr","op":"array_any","sub_expr":{"path":"$","op":"exists"},"value":1}}]`,
+	}
+	for _, raw := range badAST {
+		if _, err := CompileRulesJSON(ModeFilterOut, []byte(raw)); err == nil {
+			t.Fatalf("expected compile error for %s", raw)
+		}
+	}
+
+	// GCSMetadata.Size == -1 means absent; Size == 0 means 0 bytes.
+	progGCS, err := CompileRulesJSON(ModeFilterOut, []byte(`[{"id":"sz0","match":{"path":"$gcs.size","op":"eq","value":0}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := progGCS.Evaluate(EvalInput{Doc: map[string]any{}, GCSMeta: &GCSMetadata{Size: -1, ContentType: "text/csv"}}); res.Action != ActionForward {
+		t.Fatalf("expected negative GCS size to be treated as absent, got %+v", res)
+	}
+	if res := progGCS.Evaluate(EvalInput{Doc: map[string]any{}, GCSMeta: &GCSMetadata{Size: 0, ContentType: "text/csv"}}); res.Action != ActionDrop {
+		t.Fatalf("expected GCS size 0 to match eq 0, got %+v", res)
+	}
+
+	// Precompiled in/not_in with mixed string, exact number, bool, and null values.
+	inRules := `[{"id":"mixed_in","match":{"path":"$.v","op":"in","values":["ok",19.99,true,null]}}]`
+	for _, tc := range []struct {
+		payload string
+		want    string
+	}{
+		{`{"v":"ok"}`, ActionDrop},
+		{`{"v":19.990}`, ActionDrop},
+		{`{"v":true}`, ActionDrop},
+		{`{"v":null}`, ActionDrop},
+		{`{"v":"19.99"}`, ActionForward},
+		{`{"v":false}`, ActionForward},
+	} {
+		res := evalJSON(t, ModeFilterOut, inRules, tc.payload, nil)
+		if res.Action != tc.want {
+			t.Fatalf("payload %s: got %s, want %s", tc.payload, res.Action, tc.want)
+		}
+	}
+}

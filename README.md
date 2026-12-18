@@ -72,6 +72,24 @@ Run `sievelint mcp` over stdio to expose `lint_rules`, `eval_filter`, `dedupe_te
 
 Import `github.com/dnoe/sievelint/pkg/filter` and `github.com/dnoe/sievelint/pkg/jsonpath` directly in unit tests or webhook consumers with zero external dependencies and zero `float32`/`float64` arithmetic.
 
+Always decode webhook payloads with `jsonpath.DecodeStrict` (which uses `json.Decoder.UseNumber()`, enforces depth limits, and rejects duplicate keys) rather than `json.Unmarshal`, which produces `float64` numbers that `Program.Evaluate` will not match:
+
+```go
+prog, err := filter.CompileRulesJSON(filter.ModeFilterOut, rulesJSON)
+if err != nil {
+    return err
+}
+doc, err := jsonpath.DecodeStrict(payloadBytes)
+if err != nil {
+    return err
+}
+res := prog.Evaluate(filter.EvalInput{
+    Doc:          doc,
+    PayloadBytes: int64(len(payloadBytes)),
+    Trace:        true,
+})
+```
+
 ## GitHub Action (Offline CI/CD)
 
 Lint SieveHook filter rule ASTs, RE2 regexes, and exact decimal predicates directly in pull requests — **100% offline** in the GitHub runner using a SHA-256 verified static binary (no API keys, no network egress, zero rule or payload data leaves your runner).

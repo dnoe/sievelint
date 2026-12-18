@@ -131,6 +131,15 @@ runs:
         def escape_annotation(msg: str) -> str:
             return msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
+        def escape_property(val: str) -> str:
+            return (
+                val.replace("%", "%25")
+                .replace("\r", "%0D")
+                .replace("\n", "%0A")
+                .replace(":", "%3A")
+                .replace(",", "%2C")
+            )
+
         def escape_md(cell: str) -> str:
             return cell.replace("|", "\\|").replace("\r", "").replace("\n", " ").strip()
 
@@ -151,7 +160,7 @@ runs:
                 for root, dirs, files in os.walk(tok):
                     dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                     for fname in sorted(files):
-                        if fname.startswith("."):
+                        if fname.startswith(".") or not fname.lower().endswith(".json"):
                             continue
                         p = os.path.join(root, fname)
                         if p not in seen:
@@ -206,7 +215,7 @@ runs:
                     pass
                 if not err_msg:
                     err_msg = stderr or stdout or f"exit code {proc.returncode}"
-                print(f"::error file={path}::{escape_annotation(err_msg)}")
+                print(f"::error file={escape_property(path)}::{escape_annotation(err_msg)}")
                 summary_detail = err_msg.replace("\n", "; ")
                 if len(summary_detail) > 200:
                     summary_detail = summary_detail[:197] + "..."

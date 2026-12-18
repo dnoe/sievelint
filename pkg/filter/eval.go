@@ -66,6 +66,16 @@ const (
 	opArrayAll
 )
 
+type scalarKind int
+
+const (
+	scalarKindNone scalarKind = iota
+	scalarKindNull
+	scalarKindBool
+	scalarKindString
+	scalarKindNumber
+)
+
 type compiledNode struct {
 	isLogic  bool
 	logicOp  string // "all", "any", "not"
@@ -73,14 +83,18 @@ type compiledNode struct {
 
 	target  compiledTarget
 	op      compiledOp
-	rawVal  any
+	valKind scalarKind
+	boolVal bool
 	strVal  string
 	strLow  string
 	ratVal  *big.Rat
 	ratMin  *big.Rat
 	ratMax  *big.Rat
 	intVal  int64
-	setVals []any
+	setStr  map[string]struct{}
+	setRat  []*big.Rat
+	setBool [2]bool // [false, true]
+	setNull bool
 	re      *regexp.Regexp
 	sub     *compiledNode
 }
@@ -176,8 +190,8 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 	if depth > MaxASTDepth {
 		return nil, fmt.Errorf("AST depth exceeds %d", MaxASTDepth)
 	}
-	hasAll := len(e.All) > 0
-	hasAny := len(e.Any) > 0
+	hasAll := e.All != nil
+	hasAny := e.Any != nil
 	hasNot := e.Not != nil
 	hasLeaf := strings.TrimSpace(e.Path) != "" || strings.TrimSpace(e.Op) != ""
 
@@ -199,6 +213,12 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 	}
 	if kindCount > 1 {
 		return nil, fmt.Errorf("expression node must specify exactly one of all, any, not, or leaf predicate")
+	}
+
+	if hasAll || hasAny || hasNot {
+		if e.Value != nil || e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("logic node does not accept value, values, min, max, pattern, or sub_expr")
+		}
 	}
 
 	if hasAll || hasAny {
@@ -243,26 +263,35 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 	if tgt.kind >= targetGCSSize {
 		s.usesGCS = true
 	}
-	node := &compiledNode{target: tgt, rawVal: e.Value}
+	node := &compiledNode{target: tgt}
 	op := strings.ToLower(strings.TrimSpace(e.Op))
 	switch op {
 	case "eq":
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op eq only accepts value")
+		}
 		if e.Value == nil {
 			return nil, fmt.Errorf("op eq requires value (use is_null for null check)")
 		}
-		if err := validateScalarConstant(e.Value); err != nil {
+		if err := precompileScalar(node, e.Value); err != nil {
 			return nil, fmt.Errorf("op eq invalid value: %w", err)
 		}
 		node.op = opEq
 	case "neq":
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op neq only accepts value")
+		}
 		if e.Value == nil {
 			return nil, fmt.Errorf("op neq requires value (use not_null for non-null check)")
 		}
-		if err := validateScalarConstant(e.Value); err != nil {
+		if err := precompileScalar(node, e.Value); err != nil {
 			return nil, fmt.Errorf("op neq invalid value: %w", err)
 		}
 		node.op = opNeq
 	case "ieq":
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op ieq only accepts value")
+		}
 		sv, ok := e.Value.(string)
 		if !ok {
 			return nil, fmt.Errorf("op ieq requires a string value")
@@ -270,6 +299,9 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 		node.op = opIEq
 		node.strLow = strings.ToLower(sv)
 	case "in", "not_in":
+		if e.Value != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op %s only accepts values", op)
+		}
 		if op == "in" {
 			node.op = opIn
 		} else {
@@ -282,12 +314,34 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 			return nil, fmt.Errorf("op %s exceeds %d values", op, MaxSetValues)
 		}
 		for _, item := range e.Values {
-			if err := validateScalarConstant(item); err != nil {
-				return nil, fmt.Errorf("op %s invalid value: %w", op, err)
+			switch x := item.(type) {
+			case nil:
+				node.setNull = true
+			case bool:
+				if x {
+					node.setBool[1] = true
+				} else {
+					node.setBool[0] = true
+				}
+			case string:
+				if node.setStr == nil {
+					node.setStr = make(map[string]struct{}, len(e.Values))
+				}
+				node.setStr[x] = struct{}{}
+			case json.Number, int, int64, uint64:
+				r, err := parseExactDecimal(x)
+				if err != nil {
+					return nil, fmt.Errorf("op %s invalid value: %w", op, err)
+				}
+				node.setRat = append(node.setRat, r)
+			default:
+				return nil, fmt.Errorf("op %s invalid value: expected scalar JSON constant", op)
 			}
 		}
-		node.setVals = e.Values
 	case "prefix", "suffix", "icontains":
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op %s only accepts value", op)
+		}
 		sv, ok := scalarString(e.Value)
 		if !ok || sv == "" {
 			return nil, fmt.Errorf("op %s requires non-empty string value", op)
@@ -303,23 +357,32 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 			node.op = opIContains
 		}
 	case "contains":
-		if err := validateScalarConstant(e.Value); err != nil {
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op contains only accepts value")
+		}
+		if e.Value == nil {
+			return nil, fmt.Errorf("op contains requires non-nil value")
+		}
+		if err := precompileScalar(node, e.Value); err != nil {
 			return nil, fmt.Errorf("op contains: %w", err)
 		}
-		if sv, ok := e.Value.(string); ok {
-			if sv == "" {
-				return nil, fmt.Errorf("op contains requires non-empty value")
-			}
-			node.strVal = sv
-		} else if e.Value == nil {
-			return nil, fmt.Errorf("op contains requires non-nil value")
+		if node.valKind == scalarKindString && node.strVal == "" {
+			return nil, fmt.Errorf("op contains requires non-empty value")
 		}
 		node.op = opContains
 	case "regex":
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.SubExpr != nil {
+			return nil, fmt.Errorf("op regex only accepts pattern or value")
+		}
+		if e.Pattern != "" && e.Value != nil {
+			return nil, fmt.Errorf("op regex cannot specify both pattern and value")
+		}
 		pat := e.Pattern
 		if pat == "" {
 			if sv, ok := e.Value.(string); ok {
 				pat = sv
+			} else if e.Value != nil {
+				return nil, fmt.Errorf("op regex requires a string pattern")
 			}
 		}
 		if pat == "" || len(pat) > MaxRegexLen {
@@ -332,6 +395,9 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 		node.op = opRegex
 		node.re = re
 	case "gt", "gte", "lt", "lte":
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op %s only accepts value", op)
+		}
 		r, err := parseExactDecimal(e.Value)
 		if err != nil {
 			return nil, fmt.Errorf("op %s: %w", op, err)
@@ -348,6 +414,9 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 			node.op = opLte
 		}
 	case "between":
+		if e.Value != nil || e.Values != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op between only accepts min and max")
+		}
 		rMin, err := parseExactDecimal(e.Min)
 		if err != nil {
 			return nil, fmt.Errorf("op between min: %w", err)
@@ -363,7 +432,7 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 		node.ratMin = rMin
 		node.ratMax = rMax
 	case "exists", "missing", "is_null", "not_null", "is_empty":
-		if e.Value != nil || len(e.Values) > 0 || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+		if e.Value != nil || e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
 			return nil, fmt.Errorf("op %s does not accept value, values, min, max, pattern, or sub_expr", op)
 		}
 		switch op {
@@ -379,6 +448,9 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 			node.op = opIsEmpty
 		}
 	case "type_is":
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op type_is only accepts value")
+		}
 		sv, ok := e.Value.(string)
 		if !ok {
 			return nil, fmt.Errorf("op type_is requires string value")
@@ -392,6 +464,9 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 		node.op = opTypeIs
 		node.strLow = sv
 	case "len_eq", "len_gt", "len_gte", "len_lt", "len_lte":
+		if e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" || e.SubExpr != nil {
+			return nil, fmt.Errorf("op %s only accepts value", op)
+		}
 		n, err := parseNonNegInt64(e.Value)
 		if err != nil {
 			return nil, fmt.Errorf("op %s: %w", op, err)
@@ -410,6 +485,9 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 			node.op = opLenLte
 		}
 	case "array_any", "array_all":
+		if e.Value != nil || e.Values != nil || e.Min != nil || e.Max != nil || e.Pattern != "" {
+			return nil, fmt.Errorf("op %s only accepts sub_expr", op)
+		}
 		if e.SubExpr == nil {
 			return nil, fmt.Errorf("op %s requires sub_expr", op)
 		}
@@ -429,6 +507,32 @@ func (s *compileState) compileExpr(e Expr, depth int, insideArray bool) (*compil
 	return node, nil
 }
 
+func precompileScalar(node *compiledNode, v any) error {
+	switch x := v.(type) {
+	case nil:
+		node.valKind = scalarKindNull
+		return nil
+	case bool:
+		node.valKind = scalarKindBool
+		node.boolVal = x
+		return nil
+	case string:
+		node.valKind = scalarKindString
+		node.strVal = x
+		return nil
+	case json.Number, int, int64, uint64:
+		r, err := parseExactDecimal(x)
+		if err != nil {
+			return err
+		}
+		node.valKind = scalarKindNumber
+		node.ratVal = r
+		return nil
+	default:
+		return fmt.Errorf("expected scalar JSON constant")
+	}
+}
+
 func compileTarget(raw string, allowRoot bool) (compiledTarget, error) {
 	p := strings.TrimSpace(raw)
 	if p == "" {
@@ -439,7 +543,7 @@ func compileTarget(raw string, allowRoot bool) (compiledTarget, error) {
 		if name == "" {
 			return compiledTarget{}, fmt.Errorf("empty header name in %q", p)
 		}
-		return compiledTarget{kind: targetHeader, header: name}, nil
+		return compiledTarget{kind: targetHeader, header: textproto.CanonicalMIMEHeaderKey(name)}, nil
 	}
 	switch p {
 	case "$meta.payload_bytes":
@@ -638,26 +742,16 @@ func evalNode(n *compiledNode, scope any, in EvalInput) bool {
 
 	switch n.op {
 	case opEq:
-		return valuesEqual(val, n.rawVal)
+		return n.eqScalar(val)
 	case opNeq:
-		return !valuesEqual(val, n.rawVal)
+		return !n.eqScalar(val)
 	case opIEq:
 		sv, ok := val.(string)
 		return ok && strings.ToLower(sv) == n.strLow
 	case opIn:
-		for _, cand := range n.setVals {
-			if valuesEqual(val, cand) {
-				return true
-			}
-		}
-		return false
+		return n.inSet(val)
 	case opNotIn:
-		for _, cand := range n.setVals {
-			if valuesEqual(val, cand) {
-				return false
-			}
-		}
-		return true
+		return !n.inSet(val)
 	case opPrefix:
 		sv, ok := val.(string)
 		return ok && strings.HasPrefix(sv, n.strVal)
@@ -667,13 +761,13 @@ func evalNode(n *compiledNode, scope any, in EvalInput) bool {
 	case opContains:
 		switch x := val.(type) {
 		case string:
-			if n.strVal == "" {
+			if n.valKind != scalarKindString || n.strVal == "" {
 				return false
 			}
 			return strings.Contains(x, n.strVal)
 		case []any:
 			for _, item := range x {
-				if valuesEqual(item, n.rawVal) {
+				if n.eqScalar(item) {
 					return true
 				}
 			}
@@ -761,13 +855,73 @@ func evalNode(n *compiledNode, scope any, in EvalInput) bool {
 	}
 }
 
+func (n *compiledNode) eqScalar(val any) bool {
+	switch n.valKind {
+	case scalarKindNull:
+		return val == nil
+	case scalarKindBool:
+		bv, ok := val.(bool)
+		return ok && bv == n.boolVal
+	case scalarKindString:
+		sv, ok := val.(string)
+		return ok && sv == n.strVal
+	case scalarKindNumber:
+		switch val.(type) {
+		case json.Number, int, int64, uint64:
+		default:
+			return false
+		}
+		r, err := parseExactDecimal(val)
+		if err != nil {
+			return false
+		}
+		return r.Cmp(n.ratVal) == 0
+	default:
+		return false
+	}
+}
+
+func (n *compiledNode) inSet(val any) bool {
+	switch x := val.(type) {
+	case nil:
+		return n.setNull
+	case bool:
+		if x {
+			return n.setBool[1]
+		}
+		return n.setBool[0]
+	case string:
+		if n.setStr == nil {
+			return false
+		}
+		_, ok := n.setStr[x]
+		return ok
+	case json.Number, int, int64, uint64:
+		if len(n.setRat) == 0 {
+			return false
+		}
+		r, err := parseExactDecimal(x)
+		if err != nil {
+			return false
+		}
+		for _, cand := range n.setRat {
+			if r.Cmp(cand) == 0 {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func resolveTarget(t compiledTarget, scope any, in EvalInput) (any, bool) {
 	switch t.kind {
 	case targetHeader:
 		if in.Headers == nil {
 			return nil, false
 		}
-		vals, ok := in.Headers[textproto.CanonicalMIMEHeaderKey(t.header)]
+		vals, ok := in.Headers[t.header]
 		if !ok || len(vals) == 0 {
 			return nil, false
 		}
@@ -780,7 +934,7 @@ func resolveTarget(t compiledTarget, scope any, in EvalInput) (any, bool) {
 		}
 		return in.ContentType, true
 	case targetGCSSize:
-		if in.GCSMeta == nil {
+		if in.GCSMeta == nil || in.GCSMeta.Size < 0 {
 			return nil, false
 		}
 		return json.Number(strconv.FormatInt(in.GCSMeta.Size, 10)), true

@@ -19,7 +19,7 @@ import (
 )
 
 var (
-	version = "0.1.2"
+	version = "0.2.0"
 	commit  = "dev"
 )
 
@@ -75,8 +75,8 @@ func printUsage(w io.Writer) {
 
 Usage:
   sievelint lint        --rules <file|-> [--mode filter_out|allow_only] [--json]
-  sievelint eval        --rules <file> [--mode filter_out|allow_only] [--input <file|->] [--batch] [--header Key:Value ...] [--trace] [--json]
-  sievelint dedupe-test --expr '$.po_number+$.vendor_id' [--input <file|->] [--json]
+  sievelint eval        --rules <file|-> [--mode filter_out|allow_only] [--input <file|->] [--batch] [--header Key:Value ...] [--trace] [--json]
+  sievelint dedupe-test --expr '$.po_number+$.vendor_id' [--gcs-hash <hash>] [--input <file|->] [--json]
   sievelint verify      --preset <sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify> [--secret <s> | --secret-file <f> | SIEVEHOOK_SECRET] --sig <hdr> [--max-age 5m] [--input <file|->]
   sievelint sign        --preset <sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify> [--secret <s> | --secret-file <f> | SIEVEHOOK_SECRET] [--ts <unix>] [--input <file|->]
   sievelint mcp         Run offline JSON-RPC MCP server on stdio
@@ -129,6 +129,14 @@ func resolveSecret(flagVal, secretFile string) (string, error) {
 	return "", fmt.Errorf("secret is required (--secret, --secret-file, or SIEVEHOOK_SECRET)")
 }
 
+func emitJSONError(out io.Writer, extra map[string]any, msg string) {
+	payload := map[string]any{"error": msg}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	_ = json.NewEncoder(out).Encode(payload)
+}
+
 func runLint(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("lint", flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -138,41 +146,35 @@ func runLint(args []string, in io.Reader, out, errOut io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	fail := func(code int, msg string) int {
+		if *asJSON {
+			emitJSONError(out, map[string]any{"valid": false}, msg)
+		} else {
+			fmt.Fprintln(errOut, msg)
+		}
+		return code
+	}
+	if fs.NArg() > 0 {
+		return fail(2, fmt.Sprintf("unexpected positional arguments: %v (pass a single file via --rules <file>)", fs.Args()))
+	}
 	if strings.TrimSpace(*rulesPath) == "" {
-		fmt.Fprintln(errOut, "--rules is required")
-		return 2
+		return fail(2, "--rules is required")
 	}
 	raw, err := readInput(*rulesPath, in)
 	if err != nil {
-		fmt.Fprintf(errOut, "read rules failed: %v\n", err)
-		return 1
+		return fail(1, fmt.Sprintf("read rules failed: %v", err))
 	}
 	normMode, err := filter.NormalizeMode(*mode)
 	if err != nil {
-		if *asJSON {
-			_ = json.NewEncoder(out).Encode(map[string]any{"valid": false, "error": err.Error()})
-		} else {
-			fmt.Fprintf(errOut, "invalid rules: %v\n", err)
-		}
-		return 1
+		return fail(1, fmt.Sprintf("invalid rules: %v", err))
 	}
 	rules, err := filter.DecodeRulesJSON(raw)
 	if err != nil {
-		if *asJSON {
-			_ = json.NewEncoder(out).Encode(map[string]any{"valid": false, "error": err.Error()})
-		} else {
-			fmt.Fprintf(errOut, "invalid rules: %v\n", err)
-		}
-		return 1
+		return fail(1, fmt.Sprintf("invalid rules: %v", err))
 	}
 	prog, err := filter.Compile(normMode, rules)
 	if err != nil {
-		if *asJSON {
-			_ = json.NewEncoder(out).Encode(map[string]any{"valid": false, "error": err.Error()})
-		} else {
-			fmt.Fprintf(errOut, "invalid rules: %v\n", err)
-		}
-		return 1
+		return fail(1, fmt.Sprintf("invalid rules: %v", err))
 	}
 	if *asJSON {
 		enc := json.NewEncoder(out)
@@ -192,13 +194,13 @@ func runLint(args []string, in io.Reader, out, errOut io.Writer) int {
 func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	rulesPath := fs.String("rules", "", "Path to JSON rules file")
+	rulesPath := fs.String("rules", "", "Path to JSON rules file (or - for stdin when --input is a file)")
 	mode := fs.String("mode", filter.ModeFilterOut, "Filter mode: filter_out or allow_only")
 	inputPath := fs.String("input", "-", "Path to JSON payload or NDJSON file (or - for stdin)")
 	batch := fs.Bool("batch", false, "Evaluate input line-by-line (NDJSON)")
 	trace := fs.Bool("trace", false, "Include per-rule match trace")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
-	gcsSize := fs.Int64("gcs-size", -1, "Simulated $gcs.size bytes (-1 disables GCS metadata unless other gcs flags are set)")
+	gcsSize := fs.Int64("gcs-size", -1, "Simulated $gcs.size bytes (-1 disables $gcs.size)")
 	gcsCT := fs.String("gcs-content-type", "", "Simulated $gcs.content_type")
 	gcsCRC32C := fs.String("gcs-crc32c", "", "Simulated $gcs.crc32c")
 	gcsMD5 := fs.String("gcs-md5", "", "Simulated $gcs.md5")
@@ -208,38 +210,44 @@ func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if strings.TrimSpace(*rulesPath) == "" {
-		fmt.Fprintln(errOut, "--rules is required")
-		return 2
+	fail := func(code int, msg string) int {
+		if *asJSON {
+			emitJSONError(out, nil, msg)
+		} else {
+			fmt.Fprintln(errOut, msg)
+		}
+		return code
 	}
-	rulesRaw, err := os.ReadFile(*rulesPath)
+	if fs.NArg() > 0 {
+		return fail(2, fmt.Sprintf("unexpected positional arguments: %v (use --input <file> for payload)", fs.Args()))
+	}
+	if strings.TrimSpace(*rulesPath) == "" {
+		return fail(2, "--rules is required")
+	}
+	if strings.TrimSpace(*rulesPath) == "-" && (strings.TrimSpace(*inputPath) == "" || strings.TrimSpace(*inputPath) == "-") {
+		return fail(2, "cannot read both --rules and --input from stdin ('-')")
+	}
+	rulesRaw, err := readInput(*rulesPath, in)
 	if err != nil {
-		fmt.Fprintf(errOut, "read rules failed: %v\n", err)
-		return 1
+		return fail(1, fmt.Sprintf("read rules failed: %v", err))
 	}
 	prog, err := filter.CompileRulesJSON(*mode, rulesRaw)
 	if err != nil {
-		fmt.Fprintf(errOut, "compile rules failed: %v\n", err)
-		return 1
+		return fail(1, fmt.Sprintf("compile rules failed: %v", err))
 	}
 	httpHdrs := http.Header{}
 	for _, h := range hdrs {
 		parts := strings.SplitN(h, ":", 2)
 		if len(parts) != 2 {
-			fmt.Fprintf(errOut, "invalid --header %q (expected Key:Value)\n", h)
-			return 2
+			return fail(2, fmt.Sprintf("invalid --header %q (expected Key:Value)", h))
 		}
 		httpHdrs.Add(strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]))
 	}
 	ct := httpHdrs.Get("Content-Type")
 	var gcsMeta *filter.GCSMetadata
 	if *gcsSize >= 0 || *gcsCT != "" || *gcsCRC32C != "" || *gcsMD5 != "" || *gcsHash != "" {
-		sz := *gcsSize
-		if sz < 0 {
-			sz = 0
-		}
 		gcsMeta = &filter.GCSMetadata{
-			Size:        sz,
+			Size:        *gcsSize,
 			ContentType: *gcsCT,
 			CRC32C:      *gcsCRC32C,
 			MD5:         *gcsMD5,
@@ -250,13 +258,11 @@ func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 	if !*batch {
 		rawInput, err := readInput(*inputPath, in)
 		if err != nil {
-			fmt.Fprintf(errOut, "read input failed: %v\n", err)
-			return 1
+			return fail(1, fmt.Sprintf("read input failed: %v", err))
 		}
 		doc, err := jsonpath.DecodeStrict(rawInput)
 		if err != nil {
-			fmt.Fprintf(errOut, "invalid JSON payload: %v\n", err)
-			return 1
+			return fail(1, fmt.Sprintf("invalid JSON payload: %v", err))
 		}
 		res := prog.Evaluate(filter.EvalInput{
 			Doc:          doc,
@@ -280,8 +286,7 @@ func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 	if *inputPath != "" && *inputPath != "-" {
 		f, err := os.Open(*inputPath)
 		if err != nil {
-			fmt.Fprintf(errOut, "read input failed: %v\n", err)
-			return 1
+			return fail(1, fmt.Sprintf("read input failed: %v", err))
 		}
 		defer f.Close()
 		batchReader = f
@@ -301,8 +306,7 @@ func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 		}
 		doc, err := jsonpath.DecodeStrict(line)
 		if err != nil {
-			fmt.Fprintf(errOut, "line %d invalid JSON: %v\n", lineNum, err)
-			return 1
+			return fail(1, fmt.Sprintf("line %d invalid JSON: %v", lineNum, err))
 		}
 		res := prog.Evaluate(filter.EvalInput{
 			Doc:          doc,
@@ -324,8 +328,7 @@ func runEval(args []string, in io.Reader, out, errOut io.Writer) int {
 		}
 	}
 	if err := sc.Err(); err != nil {
-		fmt.Fprintf(errOut, "scan batch input: %v\n", err)
-		return 1
+		return fail(1, fmt.Sprintf("scan batch input: %v", err))
 	}
 	if *asJSON {
 		enc := json.NewEncoder(out)
@@ -362,28 +365,36 @@ func runDedupeTest(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("dedupe-test", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	expr := fs.String("expr", "", "JSONPath expression (e.g. $.po_number+$.vendor_id)")
+	gcsHash := fs.String("gcs-hash", "", "Optional GCS content hash to append via collision-free composite encoding")
 	inputPath := fs.String("input", "-", "Path to JSON payload (or - for stdin)")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	fail := func(code int, msg string) int {
+		if *asJSON {
+			emitJSONError(out, map[string]any{"matched": false}, msg)
+		} else {
+			fmt.Fprintln(errOut, msg)
+		}
+		return code
+	}
+	if fs.NArg() > 0 {
+		return fail(2, fmt.Sprintf("unexpected positional arguments: %v (use --input <file> for payload)", fs.Args()))
+	}
 	if strings.TrimSpace(*expr) == "" {
-		fmt.Fprintln(errOut, "--expr is required")
-		return 2
+		return fail(2, "--expr is required")
 	}
 	raw, err := readInput(*inputPath, in)
 	if err != nil {
-		fmt.Fprintf(errOut, "read input failed: %v\n", err)
-		return 1
+		return fail(1, fmt.Sprintf("read input failed: %v", err))
 	}
 	key, err := jsonpath.Extract(*expr, raw)
 	if err != nil {
-		if *asJSON {
-			_ = json.NewEncoder(out).Encode(map[string]any{"matched": false, "error": err.Error()})
-		} else {
-			fmt.Fprintf(errOut, "extract failed: %v\n", err)
-		}
-		return 1
+		return fail(1, fmt.Sprintf("extract failed: %v", err))
+	}
+	if h := strings.TrimSpace(*gcsHash); h != "" {
+		key = jsonpath.AppendComposite(key, h)
 	}
 	headerKey := jsonpath.SanitizeHeaderDedupeKey(key)
 	hash := jsonpath.HashKey(key)
@@ -412,6 +423,10 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 	maxAge := fs.Duration("max-age", 300*time.Second, "Max timestamp age (0 disables age check)")
 	inputPath := fs.String("input", "-", "Path to raw payload body (or - for stdin)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "unexpected positional arguments: %v (use --input <file> for payload)\n", fs.Args())
 		return 2
 	}
 	secret, err := resolveSecret(*secretFlag, *secretFile)
@@ -445,6 +460,14 @@ func runSign(args []string, in io.Reader, out, errOut io.Writer) int {
 	ts := fs.Int64("ts", 0, "Unix timestamp override (0 = now)")
 	inputPath := fs.String("input", "-", "Path to raw payload body (or - for stdin)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "unexpected positional arguments: %v (use --input <file> for payload)\n", fs.Args())
+		return 2
+	}
+	if *ts < 0 {
+		fmt.Fprintln(errOut, "--ts must be >= 0 (0 = now)")
 		return 2
 	}
 	secret, err := resolveSecret(*secretFlag, *secretFile)

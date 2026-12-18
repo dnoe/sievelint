@@ -10,6 +10,9 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -134,13 +137,16 @@ func splitCompositeTerms(trimmed string) ([]string, error) {
 		}
 		switch ch {
 		case '\'', '"':
-			quote = ch
+			if bracketDepth > 0 {
+				quote = ch
+			}
 		case '[':
 			bracketDepth++
 		case ']':
-			if bracketDepth > 0 {
-				bracketDepth--
+			if bracketDepth == 0 {
+				return nil, fmt.Errorf("%w: unmatched ']' in %q", ErrInvalidExpr, trimmed)
 			}
+			bracketDepth--
 		case '+':
 			if bracketDepth == 0 {
 				parts = append(parts, trimmed[start:i])
@@ -150,6 +156,12 @@ func splitCompositeTerms(trimmed string) ([]string, error) {
 				}
 			}
 		}
+	}
+	if escaped || quote != 0 {
+		return nil, fmt.Errorf("%w: unterminated quoted key in %q", ErrInvalidExpr, trimmed)
+	}
+	if bracketDepth != 0 {
+		return nil, fmt.Errorf("%w: unclosed bracket in %q", ErrInvalidExpr, trimmed)
 	}
 	parts = append(parts, trimmed[start:])
 	if len(parts) > MaxTermCount {
@@ -185,6 +197,9 @@ func parseSingle(term string) ([]Step, error) {
 			} else {
 				name = rest[:end]
 				rest = rest[end:]
+			}
+			if !isValidDotMemberName(name) {
+				return nil, fmt.Errorf("%w: invalid dot-notation field name %q in %q (use bracket notation $['...'] for special characters)", ErrInvalidExpr, name, term)
 			}
 			steps = append(steps, Step{Kind: StepField, Field: name})
 		case '[':
@@ -238,17 +253,14 @@ func parseBracket(rest, term string) (Step, string, error) {
 				case 't':
 					b.WriteByte('\t')
 				case 'u':
-					if pos+4 >= len(rest) {
-						return Step{}, "", fmt.Errorf("%w: invalid unicode escape in %q", ErrInvalidExpr, term)
-					}
-					v, err := strconv.ParseUint(rest[pos+1:pos+5], 16, 16)
+					r, consumed, err := parseUnicodeEscape(rest[pos+1:], term)
 					if err != nil {
-						return Step{}, "", fmt.Errorf("%w: invalid unicode escape in %q", ErrInvalidExpr, term)
+						return Step{}, "", err
 					}
-					b.WriteRune(rune(v))
-					pos += 4
+					b.WriteRune(r)
+					pos += consumed
 				default:
-					b.WriteByte(rest[pos])
+					return Step{}, "", fmt.Errorf("%w: invalid escape sequence \\%c in %q", ErrInvalidExpr, rest[pos], term)
 				}
 				pos++
 				continue
@@ -295,6 +307,59 @@ func parseBracket(rest, term string) (Step, string, error) {
 
 func isASCIIWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// isValidDotMemberName checks RFC 9535 member-name-shorthand characters plus '-'.
+// Special characters (wildcards, '+', spaces, quotes, brackets, operators) must use $['...'].
+func isValidDotMemberName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		if r == utf8.RuneError {
+			return false
+		}
+		if i == 0 {
+			if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' || (r >= 0x80 && !unicode.IsSpace(r) && !unicode.IsControl(r))) {
+				return false
+			}
+			continue
+		}
+		if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || (r >= 0x80 && !unicode.IsSpace(r) && !unicode.IsControl(r))) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseUnicodeEscape parses 4 hex digits after "\u" (and an optional "\uXXXX" low surrogate pair).
+// Returns the decoded rune and the number of bytes consumed after 'u'.
+func parseUnicodeEscape(s, term string) (rune, int, error) {
+	if len(s) < 4 {
+		return 0, 0, fmt.Errorf("%w: invalid unicode escape in %q", ErrInvalidExpr, term)
+	}
+	v1, err := strconv.ParseUint(s[:4], 16, 16)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: invalid unicode escape in %q", ErrInvalidExpr, term)
+	}
+	r1 := rune(v1)
+	if !utf16.IsSurrogate(r1) {
+		return r1, 4, nil
+	}
+	// Must be a high surrogate (D800..DBFF) followed by \uDC00..\uDFFF.
+	if r1 >= 0xDC00 || len(s) < 10 || s[4] != '\\' || s[5] != 'u' {
+		return 0, 0, fmt.Errorf("%w: unpaired UTF-16 surrogate in %q", ErrInvalidExpr, term)
+	}
+	v2, err := strconv.ParseUint(s[6:10], 16, 16)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: invalid unicode escape in %q", ErrInvalidExpr, term)
+	}
+	r2 := rune(v2)
+	decoded := utf16.DecodeRune(r1, r2)
+	if decoded == utf8.RuneError {
+		return 0, 0, fmt.Errorf("%w: invalid UTF-16 surrogate pair in %q", ErrInvalidExpr, term)
+	}
+	return decoded, 10, nil
 }
 
 // Extract evaluates a single or composite (`$.a+$.b`) JSONPath expression against raw JSON bytes.
@@ -494,6 +559,21 @@ func encodeCompositeValues(vals []string) string {
 		b.WriteString(v)
 	}
 	return b.String()
+}
+
+// AppendComposite combines an existing key (single or composite) with an extra component collision-free.
+func AppendComposite(base, extra string) string {
+	var joined string
+	if parts, ok := decodeLengthPrefixedComposite(base); ok {
+		joined = encodeCompositeValues(append(parts, extra))
+	} else {
+		joined = encodeCompositeValues([]string{base, extra})
+	}
+	if len(joined) > MaxValueLen {
+		sum := sha256.Sum256([]byte(joined))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return joined
 }
 
 func decodeLengthPrefixedComposite(s string) ([]string, bool) {

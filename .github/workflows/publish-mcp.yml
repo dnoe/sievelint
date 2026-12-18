@@ -26,6 +26,7 @@ jobs:
           else
             echo "version=$(jq -r .version server.json)" >> "$GITHUB_OUTPUT"
           fi
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -47,6 +48,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: false
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ steps.meta.outputs.commit }}
           tags: |
             ghcr.io/dnoe/sievelint:${{ steps.meta.outputs.version }}
             ghcr.io/dnoe/sievelint:latest

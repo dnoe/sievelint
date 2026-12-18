@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/textproto"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -119,8 +120,8 @@ func handle(req rpcReq, version string) rpcResp {
 							"properties": map[string]any{
 								"rules":        map[string]any{"type": []string{"string", "array"}, "description": "JSON array (or stringified JSON array) of filter rules."},
 								"mode":         map[string]any{"type": "string", "description": "Filter mode: filter_out (default) or allow_only."},
-								"payload":      map[string]any{"type": "string", "description": "Webhook JSON payload."},
-								"headers":      map[string]any{"type": "object", "description": "Optional HTTP headers map."},
+								"payload":      map[string]any{"type": []string{"string", "object", "array"}, "description": "Webhook JSON payload (stringified JSON or native JSON object/array)."},
+								"headers":      map[string]any{"type": "object", "description": "Optional HTTP headers map (string or string array values)."},
 								"gcs_metadata": map[string]any{"type": "object", "description": "Optional GCS object metadata (size, content_type, crc32c, md5, hash)."},
 							},
 							"required": []string{"rules", "payload"},
@@ -132,8 +133,9 @@ func handle(req rpcReq, version string) rpcResp {
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"expr":    map[string]any{"type": "string"},
-								"payload": map[string]any{"type": "string"},
+								"expr":     map[string]any{"type": "string"},
+								"payload":  map[string]any{"type": []string{"string", "object", "array"}, "description": "Webhook JSON payload (stringified JSON or native JSON object/array)."},
+								"gcs_hash": map[string]any{"type": "string", "description": "Optional GCS content hash to append via collision-free composite encoding."},
 							},
 							"required": []string{"expr", "payload"},
 						},
@@ -177,11 +179,9 @@ func handle(req rpcReq, version string) rpcResp {
 		if err := json.Unmarshal(req.Params, &call); err != nil {
 			return rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params"}}
 		}
-		var args map[string]any
+		var args map[string]json.RawMessage
 		if len(bytes.TrimSpace(call.Arguments)) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(call.Arguments))
-			dec.UseNumber()
-			if err := dec.Decode(&args); err != nil {
+			if err := json.Unmarshal(call.Arguments, &args); err != nil {
 				return rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid tool arguments"}}
 			}
 		}
@@ -191,10 +191,15 @@ func handle(req rpcReq, version string) rpcResp {
 	}
 }
 
-func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
+func callTool(id json.RawMessage, name string, args map[string]json.RawMessage) rpcResp {
 	str := func(k string) string {
-		if v, ok := args[k].(string); ok {
-			return v
+		raw, ok := args[k]
+		if !ok {
+			return ""
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
 		}
 		return ""
 	}
@@ -224,9 +229,6 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		if err != nil {
 			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
 		}
-		if len(rules) == 0 {
-			return reply(map[string]any{"valid": false, "error": "at least one rule is required"}, true)
-		}
 		prog, err := filter.Compile(mode, rules)
 		if err != nil {
 			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
@@ -251,9 +253,6 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
 		}
-		if len(rules) == 0 {
-			return reply(map[string]any{"error": "at least one rule is required"}, true)
-		}
 		prog, err := filter.Compile(mode, rules)
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
@@ -266,38 +265,14 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
 		}
-		hdrs := http.Header{}
-		if rawHdrs, ok := args["headers"].(map[string]any); ok {
-			for k, v := range rawHdrs {
-				if sv, ok := v.(string); ok {
-					hdrs.Add(textproto.CanonicalMIMEHeaderKey(k), sv)
-				}
-			}
+		hdrs, err := parseHeadersArg(args["headers"])
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
 		}
 		ct := hdrs.Get("Content-Type")
-		var gcsMeta *filter.GCSMetadata
-		if rawGCS, ok := args["gcs_metadata"].(map[string]any); ok {
-			gm := &filter.GCSMetadata{}
-			if rawSize, exists := rawGCS["size"]; exists && rawSize != nil {
-				n, err := parseNonNegInt64OrStringArg(rawSize)
-				if err != nil {
-					return reply(map[string]any{"error": "invalid gcs_metadata.size: " + err.Error()}, true)
-				}
-				gm.Size = n
-			}
-			if v, ok := rawGCS["content_type"].(string); ok {
-				gm.ContentType = v
-			}
-			if v, ok := rawGCS["crc32c"].(string); ok {
-				gm.CRC32C = v
-			}
-			if v, ok := rawGCS["md5"].(string); ok {
-				gm.MD5 = v
-			}
-			if v, ok := rawGCS["hash"].(string); ok {
-				gm.Hash = v
-			}
-			gcsMeta = gm
+		gcsMeta, err := parseGCSMetadataArg(args["gcs_metadata"])
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
 		}
 		res := prog.Evaluate(filter.EvalInput{
 			Doc:          doc,
@@ -310,9 +285,16 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		return reply(res, false)
 
 	case "dedupe_test":
-		key, err := jsonpath.Extract(str("expr"), []byte(str("payload")))
+		payloadBytes, err := extractPayloadBytes(args["payload"])
 		if err != nil {
 			return reply(map[string]any{"matched": false, "error": err.Error()}, true)
+		}
+		key, err := jsonpath.Extract(str("expr"), payloadBytes)
+		if err != nil {
+			return reply(map[string]any{"matched": false, "error": err.Error()}, true)
+		}
+		if gcsHash := strings.TrimSpace(str("gcs_hash")); gcsHash != "" {
+			key = jsonpath.AppendComposite(key, gcsHash)
 		}
 		return reply(map[string]any{
 			"matched":    true,
@@ -323,8 +305,8 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 
 	case "verify_signature":
 		maxAge := 300 * time.Second
-		if rawMaxAge, exists := args["max_age_sec"]; exists && rawMaxAge != nil {
-			secs, err := parseNonNegInt64Arg(rawMaxAge)
+		if rawMaxAge, exists := args["max_age_sec"]; exists && len(bytes.TrimSpace(rawMaxAge)) > 0 && !bytes.Equal(bytes.TrimSpace(rawMaxAge), []byte("null")) {
+			secs, err := parseNonNegInt64Raw(rawMaxAge)
 			if err != nil {
 				return reply(map[string]any{"valid": false, "error": "invalid max_age_sec: " + err.Error()}, true)
 			}
@@ -337,7 +319,11 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 		return reply(map[string]any{"valid": true}, false)
 
 	case "sign_webhook":
-		hdr, val, err := sig.SignHeader(str("preset"), str("secret"), time.Now().Unix(), []byte(str("payload")))
+		secret := str("secret")
+		if strings.TrimSpace(secret) == "" {
+			return reply(map[string]any{"error": "webhook secret is required"}, true)
+		}
+		hdr, val, err := sig.SignHeader(str("preset"), secret, time.Now().Unix(), []byte(str("payload")))
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
 		}
@@ -348,44 +334,155 @@ func callTool(id json.RawMessage, name string, args map[string]any) rpcResp {
 	}
 }
 
-func extractRulesRaw(v any) ([]byte, error) {
-	switch x := v.(type) {
-	case nil:
+func extractRulesRaw(raw json.RawMessage) ([]byte, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, fmt.Errorf("rules is required")
-	case string:
-		if strings.TrimSpace(x) == "" {
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, fmt.Errorf("rules must be a JSON array or stringified JSON array")
+		}
+		if strings.TrimSpace(s) == "" {
 			return nil, fmt.Errorf("rules is required")
 		}
-		return []byte(x), nil
-	case []any, map[string]any:
-		raw, err := json.Marshal(x)
-		if err != nil {
-			return nil, fmt.Errorf("encode rules: %w", err)
-		}
-		return raw, nil
+		return []byte(s), nil
+	case '[', '{':
+		return trimmed, nil
 	default:
 		return nil, fmt.Errorf("rules must be a JSON array or stringified JSON array")
 	}
 }
 
-func extractPayloadBytes(v any) ([]byte, error) {
-	switch x := v.(type) {
-	case nil:
+func extractPayloadBytes(raw json.RawMessage) ([]byte, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, fmt.Errorf("payload is required")
-	case string:
-		if strings.TrimSpace(x) == "" {
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, fmt.Errorf("payload must be a JSON string, object, or array")
+		}
+		if strings.TrimSpace(s) == "" {
 			return nil, fmt.Errorf("payload is required")
 		}
-		return []byte(x), nil
-	case map[string]any, []any:
-		raw, err := json.Marshal(x)
-		if err != nil {
-			return nil, fmt.Errorf("encode payload: %w", err)
-		}
-		return raw, nil
+		return []byte(s), nil
+	case '{', '[':
+		return trimmed, nil
 	default:
-		return nil, fmt.Errorf("payload must be a JSON string or object")
+		return nil, fmt.Errorf("payload must be a JSON string, object, or array")
 	}
+}
+
+func parseHeadersArg(raw json.RawMessage) (http.Header, error) {
+	hdrs := http.Header{}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return hdrs, nil
+	}
+	var rawHdrs map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawHdrs); err != nil {
+		return nil, fmt.Errorf("headers must be an object mapping header names to string or string array values")
+	}
+	keys := make([]string, 0, len(rawHdrs))
+	for k := range rawHdrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		canon := textproto.CanonicalMIMEHeaderKey(k)
+		vt := bytes.TrimSpace(rawHdrs[k])
+		if len(vt) == 0 || bytes.Equal(vt, []byte("null")) {
+			return nil, fmt.Errorf("invalid header value for %q: must be string or string array", k)
+		}
+		switch vt[0] {
+		case '"':
+			var sv string
+			if err := json.Unmarshal(vt, &sv); err != nil {
+				return nil, fmt.Errorf("invalid header value for %q: %w", k, err)
+			}
+			hdrs.Add(canon, sv)
+		case '[':
+			var arr []json.RawMessage
+			if err := json.Unmarshal(vt, &arr); err != nil {
+				return nil, fmt.Errorf("invalid header array for %q: %w", k, err)
+			}
+			for _, elem := range arr {
+				et := bytes.TrimSpace(elem)
+				if len(et) == 0 || et[0] != '"' {
+					return nil, fmt.Errorf("invalid header value in array for %q: elements must be strings", k)
+				}
+				var sv string
+				if err := json.Unmarshal(et, &sv); err != nil {
+					return nil, fmt.Errorf("invalid header value in array for %q: %w", k, err)
+				}
+				hdrs.Add(canon, sv)
+			}
+		default:
+			return nil, fmt.Errorf("invalid header value for %q: must be string or string array", k)
+		}
+	}
+	return hdrs, nil
+}
+
+func parseGCSMetadataArg(raw json.RawMessage) (*filter.GCSMetadata, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var rawGCS map[string]any
+	if err := dec.Decode(&rawGCS); err != nil {
+		return nil, fmt.Errorf("gcs_metadata must be an object")
+	}
+	if len(rawGCS) == 0 {
+		return nil, nil
+	}
+	gm := &filter.GCSMetadata{Size: -1}
+	hasAny := false
+	if rawSize, exists := rawGCS["size"]; exists && rawSize != nil {
+		n, err := parseNonNegInt64OrStringArg(rawSize)
+		if err != nil {
+			return nil, fmt.Errorf("invalid gcs_metadata.size: %w", err)
+		}
+		gm.Size = n
+		hasAny = true
+	}
+	if v, ok := rawGCS["content_type"].(string); ok && v != "" {
+		gm.ContentType = v
+		hasAny = true
+	}
+	if v, ok := rawGCS["crc32c"].(string); ok && v != "" {
+		gm.CRC32C = v
+		hasAny = true
+	}
+	if v, ok := rawGCS["md5"].(string); ok && v != "" {
+		gm.MD5 = v
+		hasAny = true
+	}
+	if v, ok := rawGCS["hash"].(string); ok && v != "" {
+		gm.Hash = v
+		hasAny = true
+	}
+	if !hasAny {
+		return nil, nil
+	}
+	return gm, nil
+}
+
+func parseNonNegInt64Raw(raw json.RawMessage) (int64, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return 0, fmt.Errorf("must be a non-negative integer")
+	}
+	return parseNonNegInt64Arg(v)
 }
 
 func parseNonNegInt64OrStringArg(v any) (int64, error) {

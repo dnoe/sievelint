@@ -73,7 +73,7 @@ func TestLintAndEvalCLI(t *testing.T) {
 func TestDedupeSignVerifyVersion(t *testing.T) {
 	var out, errOut bytes.Buffer
 
-	if code := run([]string{"--version"}, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "sievelint 0.1.2") {
+	if code := run([]string{"--version"}, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "sievelint 0.2.0") {
 		t.Fatalf("version failed code=%d out=%s", code, out.String())
 	}
 
@@ -140,6 +140,85 @@ func TestDedupeSignVerifyVersion(t *testing.T) {
 	oversized := strings.Repeat("a", maxInputBytes+10)
 	if code := run([]string{"sign", "--preset", "sievehook", "--secret", "s3cr3t"}, strings.NewReader(oversized), &out, &errOut); code == 0 {
 		t.Fatalf("expected oversized stdin sign to fail instead of truncating")
+	}
+}
+
+func TestCLIPositionalArgsGCSHashEmptyRulesAndJSONErrors(t *testing.T) {
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "rules.json")
+	if err := os.WriteFile(rulesPath, []byte(`[{"id":"sz0","match":{"path":"$gcs.size","op":"eq","value":0}}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payloadPath := filepath.Join(dir, "payload.json")
+	if err := os.WriteFile(payloadPath, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trailing positional args rejected with exit code 2 on all subcommands.
+	for _, argv := range [][]string{
+		{"lint", "--rules", rulesPath, "extra.json"},
+		{"eval", "--rules", rulesPath, payloadPath},
+		{"dedupe-test", "--expr", "$.id", payloadPath},
+		{"verify", "--secret", "s", "--sig", "t=1,v1=aa", payloadPath},
+		{"sign", "--secret", "s", payloadPath},
+	} {
+		var out, errOut bytes.Buffer
+		if code := run(argv, strings.NewReader(`{}`), &out, &errOut); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d (out=%s err=%s)", argv, code, out.String(), errOut.String())
+		}
+	}
+
+	// Negative --ts rejected with exit code 2.
+	var out, errOut bytes.Buffer
+	if code := run([]string{"sign", "--secret", "s", "--ts", "-1"}, strings.NewReader(`{}`), &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 for negative --ts, got %d", code)
+	}
+
+	// dedupe-test --gcs-hash appends collision-free component.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"dedupe-test", "--expr", "$.po", "--gcs-hash", "abc123", "--json"}, strings.NewReader(`{"po":"PO-1"}`), &out, &errOut); code != 0 || !strings.Contains(out.String(), `"header_key": "PO-1:abc123"`) {
+		t.Fatalf("dedupe-test --gcs-hash failed code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	// --gcs-content-type without --gcs-size does not fabricate $gcs.size == 0.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"eval", "--rules", rulesPath, "--gcs-content-type", "text/csv", "--json"}, strings.NewReader(`{}`), &out, &errOut); code != 0 || !strings.Contains(out.String(), `"action": "forward"`) {
+		t.Fatalf("expected absent --gcs-size to forward, code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	// eval supports --rules - when --input is a file, and rejects both '-'.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"eval", "--rules", "-", "--input", payloadPath, "--json"}, strings.NewReader(`[]`), &out, &errOut); code != 0 || !strings.Contains(out.String(), `"action": "forward"`) {
+		t.Fatalf("eval --rules - --input file failed code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"eval", "--rules", "-", "--input", "-", "--json"}, strings.NewReader(`[]`), &out, &errOut); code != 2 || !strings.Contains(out.String(), `"error"`) {
+		t.Fatalf("expected JSON error exit 2 for double stdin, got code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	// --json emits structured JSON error on stdout for lint/eval/dedupe-test errors.
+	emptyFile := filepath.Join(dir, "empty.json")
+	if err := os.WriteFile(emptyFile, []byte("   "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"lint", "--rules", emptyFile, "--json"}, nil, &out, &errOut); code == 0 || !strings.Contains(out.String(), `"error"`) {
+		t.Fatalf("expected lint empty file JSON error, code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"eval", "--rules", filepath.Join(dir, "missing.json"), "--json"}, strings.NewReader(`{}`), &out, &errOut); code == 0 || !strings.Contains(out.String(), `"error"`) {
+		t.Fatalf("expected eval missing rules JSON error, code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"dedupe-test", "--expr", "$.id", "--input", filepath.Join(dir, "missing.json"), "--json"}, nil, &out, &errOut); code == 0 || !strings.Contains(out.String(), `"error"`) {
+		t.Fatalf("expected dedupe-test missing input JSON error, code=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
 }
 

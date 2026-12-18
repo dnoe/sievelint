@@ -83,12 +83,24 @@ func VerifyTimestamped(secret, header string, body []byte, now time.Time, maxAge
 
 // SignHeader builds the outbound signature header name and value for a given preset.
 func SignHeader(preset, secret string, tsUnix int64, body []byte) (string, string, error) {
+	if secret == "" {
+		return "", "", errors.New("webhook secret is required")
+	}
 	switch strings.ToLower(strings.TrimSpace(preset)) {
 	case "", PresetSieveHook:
+		if tsUnix <= 0 {
+			return "", "", errors.New("timestamp must be positive unix seconds")
+		}
 		return "X-SieveHook-Signature", SignTimestamped(secret, tsUnix, body), nil
 	case "hook", PresetHook:
+		if tsUnix <= 0 {
+			return "", "", errors.New("timestamp must be positive unix seconds")
+		}
 		return "X-Hook-Signature", SignTimestamped(secret, tsUnix, body), nil
 	case "stripe", PresetStripe:
+		if tsUnix <= 0 {
+			return "", "", errors.New("timestamp must be positive unix seconds")
+		}
 		return "Stripe-Signature", SignTimestamped(secret, tsUnix, body), nil
 	case "github", PresetGitHub:
 		mac := hmac.New(sha256.New, []byte(secret))
