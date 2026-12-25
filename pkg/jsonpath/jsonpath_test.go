@@ -197,3 +197,54 @@ func TestAppendCompositeAndNIT1022(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleKeyCompositeDomainSeparation(t *testing.T) {
+	singleSpoof, err := Extract("$.id", []byte("{\"id\":\"\\u001f1:x1:y\"}"))
+	if err != nil {
+		t.Fatalf("Extract single spoof failed: %v", err)
+	}
+	comp, err := Extract("$.a+$.b", []byte(`{"a":"x","b":"y"}`))
+	if err != nil {
+		t.Fatalf("Extract composite failed: %v", err)
+	}
+	if singleSpoof == comp {
+		t.Fatalf("expected single key starting with \\x1f to be domain-separated from composite, both=%q", singleSpoof)
+	}
+	if HashKey(singleSpoof) == HashKey(comp) {
+		t.Fatalf("expected distinct hashes for spoofed single key vs composite, both=%s", HashKey(singleSpoof))
+	}
+	if !strings.HasPrefix(singleSpoof, singleEscapePrefix) {
+		t.Fatalf("expected singleEscapePrefix on spoofed single key, got %q", singleSpoof)
+	}
+	if _, ok := decodeLengthPrefixedComposite(singleSpoof); ok {
+		t.Fatalf("decodeLengthPrefixedComposite must return false for escaped single key %q", singleSpoof)
+	}
+
+	// Normal non-\x1f single keys remain unaltered.
+	normal, err := Extract("$.id", []byte(`{"id":"urn:uuid:123"}`))
+	if err != nil {
+		t.Fatalf("Extract normal failed: %v", err)
+	}
+	if normal != "urn:uuid:123" || EscapeSingleKey(normal) != "urn:uuid:123" {
+		t.Fatalf("expected normal single key unaltered, got %q", normal)
+	}
+
+	// AppendComposite unwraps singleEscapePrefix before encoding [rawBase, extra].
+	appendedSingle := AppendComposite(singleSpoof, "extra")
+	expectedAppended := encodeCompositeValues([]string{"\x1f1:x1:y", "extra"})
+	if appendedSingle != expectedAppended {
+		t.Fatalf("AppendComposite(singleSpoof, extra) = %q, want %q", appendedSingle, expectedAppended)
+	}
+	if hk := SanitizeHeaderDedupeKey(appendedSingle); hk != "1%3Ax1%3Ay:extra" {
+		t.Fatalf("SanitizeHeaderDedupeKey(appendedSingle) = %q, want %q", hk, "1%3Ax1%3Ay:extra")
+	}
+
+	// SanitizeHeaderDedupeKey unwraps singleEscapePrefix and strips control chars without splitting on \x1f.
+	if hk := SanitizeHeaderDedupeKey(singleSpoof); hk != "1:x1:y" {
+		t.Fatalf("SanitizeHeaderDedupeKey(singleSpoof) = %q, want %q", hk, "1:x1:y")
+	}
+	withMidCtrl := EscapeSingleKey("\x1fa\x1fb")
+	if hk := SanitizeHeaderDedupeKey(withMidCtrl); hk != "ab" {
+		t.Fatalf("SanitizeHeaderDedupeKey(withMidCtrl) = %q, want %q (must not split on \\x1f)", hk, "ab")
+	}
+}

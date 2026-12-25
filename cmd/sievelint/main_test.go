@@ -73,7 +73,7 @@ func TestLintAndEvalCLI(t *testing.T) {
 func TestDedupeSignVerifyVersion(t *testing.T) {
 	var out, errOut bytes.Buffer
 
-	if code := run([]string{"--version"}, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "sievelint 0.2.0") {
+	if code := run([]string{"--version"}, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "sievelint 0.2.1") {
 		t.Fatalf("version failed code=%d out=%s", code, out.String())
 	}
 

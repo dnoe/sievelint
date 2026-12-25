@@ -255,3 +255,59 @@ func TestMCPRawPayloadHeadersGCSAndSignValidation(t *testing.T) {
 		t.Fatalf("expected sign_webhook empty/omitted secret errors, got:\n%s\n%s", lines[6], lines[7])
 	}
 }
+
+func TestMCPVerifySignatureMaxAgeOverflowGuard(t *testing.T) {
+	secret := "whsec_overflow_test"
+	payload := `{"ok":true}`
+	_, staleSig, err := sig.SignHeader(sig.PresetSieveHook, secret, time.Now().Add(-10*time.Minute).Unix(), []byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqs := strings.Join([]string{
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_signature","arguments":{"preset":"sievehook","secret":%q,"signature":%q,"payload":%q,"max_age_sec":9223372037}}}`, secret, staleSig, payload),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_signature","arguments":{"preset":"sievehook","secret":%q,"signature":%q,"payload":%q,"max_age_sec":99999999999}}}`, secret, staleSig, payload),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"verify_signature","arguments":{"preset":"sievehook","secret":%q,"signature":%q,"payload":%q,"max_age_sec":31536000}}}`, secret, staleSig, payload),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verify_signature","arguments":{"preset":"sievehook","secret":%q,"signature":%q,"payload":%q,"max_age_sec":31536001}}}`, secret, staleSig, payload),
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := Serve(strings.NewReader(reqs), &out, "0.2.1"); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d:\n%s", len(lines), out.String())
+	}
+
+	parseTool := func(line string) (string, bool) {
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			t.Fatalf("unmarshal %s: %v", line, err)
+		}
+		if len(env.Result.Content) == 0 {
+			t.Fatalf("missing content in %s", line)
+		}
+		return env.Result.Content[0].Text, env.Result.IsError
+	}
+
+	for _, idx := range []int{0, 1, 3} {
+		txt, isErr := parseTool(lines[idx])
+		if !isErr || !strings.Contains(txt, "exceeds maximum 31536000 seconds") {
+			t.Fatalf("line %d: expected max_age_sec overflow rejection, got isErr=%t txt=%s", idx, isErr, txt)
+		}
+		if strings.Contains(txt, `"valid": true`) {
+			t.Fatalf("line %d: stale signature must not pass: %s", idx, txt)
+		}
+	}
+	if txt, isErr := parseTool(lines[2]); isErr || !strings.Contains(txt, `"valid": true`) {
+		t.Fatalf("expected exact boundary max_age_sec=31536000 to accept 10m-old signature, got isErr=%t txt=%s", isErr, txt)
+	}
+}

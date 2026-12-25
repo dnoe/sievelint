@@ -402,7 +402,7 @@ func (c CompiledComposite) ExtractDoc(doc any) (string, error) {
 	}
 	var joined string
 	if len(vals) == 1 {
-		joined = vals[0]
+		joined = EscapeSingleKey(vals[0])
 	} else {
 		joined = encodeCompositeValues(vals)
 	}
@@ -550,6 +550,17 @@ func canonicalScalar(v any) (string, error) {
 	}
 }
 
+const singleEscapePrefix = "\x1f\x00"
+
+// EscapeSingleKey domain-separates single-term keys starting with \x1f from
+// \x1f<len>: composite keys without altering normal non-\x1f single strings.
+func EscapeSingleKey(s string) string {
+	if strings.HasPrefix(s, "\x1f") {
+		return singleEscapePrefix + s
+	}
+	return s
+}
+
 func encodeCompositeValues(vals []string) string {
 	var b strings.Builder
 	b.WriteByte('\x1f')
@@ -567,7 +578,8 @@ func AppendComposite(base, extra string) string {
 	if parts, ok := decodeLengthPrefixedComposite(base); ok {
 		joined = encodeCompositeValues(append(parts, extra))
 	} else {
-		joined = encodeCompositeValues([]string{base, extra})
+		rawBase := strings.TrimPrefix(base, singleEscapePrefix)
+		joined = encodeCompositeValues([]string{rawBase, extra})
 	}
 	if len(joined) > MaxValueLen {
 		sum := sha256.Sum256([]byte(joined))
@@ -632,14 +644,7 @@ func SanitizeHeaderDedupeKey(s string) string {
 		}
 		return strings.Join(clean, ":")
 	}
-	if strings.ContainsRune(s, '\x1f') {
-		rawParts := strings.Split(s, "\x1f")
-		clean := make([]string, len(rawParts))
-		for i, p := range rawParts {
-			clean[i] = sanitizeCompositePart(p)
-		}
-		return strings.Join(clean, ":")
-	}
+	s = strings.TrimPrefix(s, singleEscapePrefix)
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1

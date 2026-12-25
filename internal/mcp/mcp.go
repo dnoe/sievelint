@@ -191,6 +191,8 @@ func handle(req rpcReq, version string) rpcResp {
 	}
 }
 
+const maxVerifySignatureAgeSec int64 = 365 * 86400
+
 func callTool(id json.RawMessage, name string, args map[string]json.RawMessage) rpcResp {
 	str := func(k string) string {
 		raw, ok := args[k]
@@ -309,6 +311,9 @@ func callTool(id json.RawMessage, name string, args map[string]json.RawMessage) 
 			secs, err := parseNonNegInt64Raw(rawMaxAge)
 			if err != nil {
 				return reply(map[string]any{"valid": false, "error": "invalid max_age_sec: " + err.Error()}, true)
+			}
+			if secs > maxVerifySignatureAgeSec {
+				return reply(map[string]any{"valid": false, "error": "invalid max_age_sec: exceeds maximum 31536000 seconds"}, true)
 			}
 			maxAge = time.Duration(secs) * time.Second
 		}
