@@ -83,4 +83,20 @@ func TestSignAndVerifyPresets(t *testing.T) {
 	if err := VerifyRequest(PresetHook, secret, http.Header{"X-Sievehook-Signature": []string{validSig}}, body, now, 5*time.Minute); err != nil {
 		t.Fatalf("PresetHook should accept X-SieveHook-Signature: %v", err)
 	}
+
+	// Negative maxAge, duplicate t=, and >16 v1= tokens must be rejected.
+	if err := VerifyTimestamped(secret, validSig, body, now, -5*time.Minute); err == nil {
+		t.Fatal("expected negative maxAge to fail")
+	}
+	dupT := "t=1700000000," + validSig
+	if err := VerifyTimestamped(secret, dupT, body, now, 5*time.Minute); err == nil {
+		t.Fatal("expected duplicate t= to fail")
+	}
+	hdr17 := "t=1700000000"
+	for range 17 {
+		hdr17 += ",v1=0000000000000000000000000000000000000000000000000000000000000000"
+	}
+	if err := VerifyTimestamped(secret, hdr17, body, now, 5*time.Minute); err == nil {
+		t.Fatal("expected >16 v1= tokens to fail")
+	}
 }

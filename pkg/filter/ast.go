@@ -68,6 +68,50 @@ type Expr struct {
 	SubExpr *Expr  `json:"sub_expr,omitempty"`
 }
 
+// MarshalJSON preserves falsy scalar operands (false, "", 0) that Go's interface
+// omitempty would otherwise drop on Value, Min, and Max.
+func (e Expr) MarshalJSON() ([]byte, error) {
+	var valPtr, minPtr, maxPtr *any
+	if e.Value != nil {
+		v := e.Value
+		valPtr = &v
+	}
+	if e.Min != nil {
+		v := e.Min
+		minPtr = &v
+	}
+	if e.Max != nil {
+		v := e.Max
+		maxPtr = &v
+	}
+	type exprWire struct {
+		All     []Expr `json:"all,omitempty"`
+		Any     []Expr `json:"any,omitempty"`
+		Not     *Expr  `json:"not,omitempty"`
+		Path    string `json:"path,omitempty"`
+		Op      string `json:"op,omitempty"`
+		Value   *any   `json:"value,omitempty"`
+		Values  []any  `json:"values,omitempty"`
+		Min     *any   `json:"min,omitempty"`
+		Max     *any   `json:"max,omitempty"`
+		Pattern string `json:"pattern,omitempty"`
+		SubExpr *Expr  `json:"sub_expr,omitempty"`
+	}
+	return json.Marshal(exprWire{
+		All:     e.All,
+		Any:     e.Any,
+		Not:     e.Not,
+		Path:    e.Path,
+		Op:      e.Op,
+		Value:   valPtr,
+		Values:  e.Values,
+		Min:     minPtr,
+		Max:     maxPtr,
+		Pattern: e.Pattern,
+		SubExpr: e.SubExpr,
+	})
+}
+
 // GCSMetadata carries resolved GCS object attributes when GCS chasing runs before filter evaluation.
 type GCSMetadata struct {
 	Size        int64

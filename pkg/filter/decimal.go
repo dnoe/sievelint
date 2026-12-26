@@ -16,8 +16,12 @@ const (
 
 var ErrInvalidNumber = errors.New("invalid exact decimal value")
 
-// parseExactDecimal converts a JSON scalar number (json.Number, string, int, int64, uint64)
+// ParseExactDecimal converts a JSON scalar number (json.Number, string, int, int64, uint64)
 // into an exact *big.Rat while bounding length and exponent magnitude to prevent OOM DoS.
+func ParseExactDecimal(v any) (*big.Rat, error) {
+	return parseExactDecimal(v)
+}
+
 func parseExactDecimal(v any) (*big.Rat, error) {
 	var raw string
 	switch x := v.(type) {

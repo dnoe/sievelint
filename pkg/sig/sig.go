@@ -37,20 +37,34 @@ func SignTimestamped(secret string, tsUnix int64, body []byte) string {
 
 // VerifyTimestamped verifies `t=<ts>,v1=<hex>` within maxAge tolerance (if maxAge > 0).
 func VerifyTimestamped(secret, header string, body []byte, now time.Time, maxAge time.Duration) error {
-	if secret == "" || strings.TrimSpace(header) == "" {
+	if maxAge < 0 {
+		return fmt.Errorf("%w: maxAge must be >= 0", ErrInvalidSignature)
+	}
+	trimmed := strings.TrimSpace(header)
+	if secret == "" || trimmed == "" || len(trimmed) > 4096 {
 		return ErrInvalidSignature
 	}
 	var tsStr string
+	var seenTS bool
 	var sigs []string
-	for _, part := range strings.Split(header, ",") {
+	var v1Seen int
+	for _, part := range strings.Split(trimmed, ",") {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
 		if len(kv) != 2 {
 			continue
 		}
 		switch kv[0] {
 		case "t":
+			if seenTS || tsStr != "" {
+				return ErrInvalidSignature
+			}
+			seenTS = true
 			tsStr = strings.TrimSpace(kv[1])
 		case "v1":
+			if v1Seen >= 16 {
+				return ErrInvalidSignature
+			}
+			v1Seen++
 			sigs = append(sigs, strings.TrimSpace(kv[1]))
 		}
 	}
@@ -74,7 +88,7 @@ func VerifyTimestamped(secret, header string, body []byte, now time.Time, maxAge
 	expected := mac.Sum(nil)
 	for _, s := range sigs {
 		got, err := hex.DecodeString(s)
-		if err == nil && subtle.ConstantTimeCompare(got, expected) == 1 {
+		if err == nil && len(got) == sha256.Size && subtle.ConstantTimeCompare(got, expected) == 1 {
 			return nil
 		}
 	}

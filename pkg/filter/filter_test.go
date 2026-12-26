@@ -405,4 +405,26 @@ func TestStrictASTDecodeAndGCSSizeAbsent(t *testing.T) {
 			t.Fatalf("payload %s: got %s, want %s", tc.payload, res.Action, tc.want)
 		}
 	}
+
+	// Expr.MarshalJSON preserves falsy scalar operands (false, 0, "") and ParseExactDecimal is exported.
+	for _, tc := range []struct {
+		expr Expr
+		want string
+	}{
+		{Expr{Path: "$.ok", Op: "eq", Value: false}, `"value":false`},
+		{Expr{Path: "$.n", Op: "eq", Value: 0}, `"value":0`},
+		{Expr{Path: "$.s", Op: "eq", Value: ""}, `"value":""`},
+		{Expr{Path: "$.n", Op: "between", Min: 0, Max: 10}, `"min":0`},
+	} {
+		b, err := json.Marshal(tc.expr)
+		if err != nil {
+			t.Fatalf("MarshalJSON(%+v): %v", tc.expr, err)
+		}
+		if !strings.Contains(string(b), tc.want) {
+			t.Fatalf("MarshalJSON got %s, want substring %s", b, tc.want)
+		}
+	}
+	if r, err := ParseExactDecimal("19.99"); err != nil || r.RatString() != "1999/100" {
+		t.Fatalf("ParseExactDecimal failed: r=%v err=%v", r, err)
+	}
 }
