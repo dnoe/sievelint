@@ -37,13 +37,61 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+const maxMCPLineBytes = 4 * 1024 * 1024
+
+func readBoundedLine(br *bufio.Reader, limit int) ([]byte, bool, error) {
+	var buf []byte
+	tooLong := false
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			if len(buf)+len(chunk) > limit {
+				tooLong = true
+				buf = nil
+			} else if !tooLong {
+				buf = append(buf, chunk...)
+			}
+			continue
+		}
+		if err != nil {
+			if err == io.EOF {
+				if tooLong {
+					return nil, true, nil
+				}
+				if len(buf) == 0 && len(chunk) == 0 {
+					return nil, false, io.EOF
+				}
+				if len(buf)+len(chunk) > limit {
+					return nil, true, nil
+				}
+				return append(buf, chunk...), false, nil
+			}
+			return nil, false, err
+		}
+		if tooLong || len(buf)+len(chunk) > limit {
+			return nil, true, nil
+		}
+		return append(buf, chunk...), false, nil
+	}
+}
+
 // Serve runs a stdio JSON-RPC MCP server exposing offline SieveHook developer tools.
 func Serve(in io.Reader, out io.Writer, version string) error {
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	br := bufio.NewReaderSize(in, 64*1024)
 	enc := json.NewEncoder(out)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	for {
+		rawLine, tooLong, err := readBoundedLine(br, maxMCPLineBytes)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if tooLong {
+			_ = enc.Encode(rpcResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "request exceeds maximum line size"}})
+			continue
+		}
+		line := strings.TrimSpace(string(rawLine))
 		if line == "" {
 			continue
 		}
@@ -73,7 +121,6 @@ func Serve(in io.Reader, out io.Writer, version string) error {
 			return err
 		}
 	}
-	return sc.Err()
 }
 
 func handle(req rpcReq, version string) rpcResp {
