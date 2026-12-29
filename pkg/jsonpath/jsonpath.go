@@ -552,10 +552,10 @@ func canonicalScalar(v any) (string, error) {
 
 const singleEscapePrefix = "\x1f\x00"
 
-// EscapeSingleKey domain-separates single-term keys starting with \x1f from
-// \x1f<len>: composite keys without altering normal non-\x1f single strings.
+// EscapeSingleKey domain-separates single-term keys starting with \x1f or sha256: from
+// \x1f<len>: composite keys and overflow hashes without altering normal single strings.
 func EscapeSingleKey(s string) string {
-	if strings.HasPrefix(s, "\x1f") {
+	if strings.HasPrefix(s, "\x1f") || strings.HasPrefix(s, "sha256:") {
 		return singleEscapePrefix + s
 	}
 	return s

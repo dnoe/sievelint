@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-
-	"github.com/dnoe/sievelint/pkg/jsonpath"
 )
 
 const (
@@ -169,12 +167,11 @@ func DecodeRulesJSON(raw []byte) ([]Rule, error) {
 	if len(trimmed) > MaxRulesJSONBytes {
 		return nil, fmt.Errorf("%w: rules JSON exceeds %d bytes", ErrInvalidProgram, MaxRulesJSONBytes)
 	}
-	// Validate strict JSON syntax, nesting depth, duplicate keys, and top-level array type.
-	doc, err := jsonpath.DecodeStrict(trimmed)
-	if err != nil {
-		return nil, fmt.Errorf("%w: invalid rules JSON: %v", ErrInvalidProgram, err)
+	// Validate strict JSON syntax, nesting depth (MaxASTDepth+16=24), duplicate keys, and top-level array type.
+	if err := checkNoDuplicateJSONKeys(trimmed); err != nil {
+		return nil, err
 	}
-	if _, ok := doc.([]any); !ok {
+	if trimmed[0] != '[' {
 		return nil, fmt.Errorf("%w: rules JSON must be a JSON array", ErrInvalidProgram)
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
@@ -192,4 +189,64 @@ func DecodeRulesJSON(raw []byte) ([]Rule, error) {
 		rules = []Rule{}
 	}
 	return rules, nil
+}
+
+func checkNoDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := scanTokenNoDupKeys(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("%w: trailing data in rules JSON", ErrInvalidProgram)
+	}
+	return nil
+}
+
+func scanTokenNoDupKeys(dec *json.Decoder, depth int) error {
+	if depth > MaxASTDepth+16 {
+		return fmt.Errorf("%w: rules JSON nesting too deep", ErrInvalidProgram)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: invalid rules JSON: %v", ErrInvalidProgram, err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("%w: invalid rules JSON: %v", ErrInvalidProgram, err)
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return fmt.Errorf("%w: invalid object key in rules JSON", ErrInvalidProgram)
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("%w: duplicate JSON key %q in rules JSON", ErrInvalidProgram, key)
+			}
+			seen[key] = struct{}{}
+			if err := scanTokenNoDupKeys(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return fmt.Errorf("%w: invalid rules JSON: %v", ErrInvalidProgram, err)
+		}
+	case '[':
+		for dec.More() {
+			if err := scanTokenNoDupKeys(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return fmt.Errorf("%w: invalid rules JSON: %v", ErrInvalidProgram, err)
+		}
+	}
+	return nil
 }

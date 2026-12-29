@@ -252,6 +252,39 @@ func callTool(id json.RawMessage, name string, args map[string]json.RawMessage) 
 		}
 		return ""
 	}
+	reqStr := func(k string) (string, error) {
+		raw, ok := args[k]
+		if !ok {
+			return "", fmt.Errorf("%s is required and must be a string", k)
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
+			return "", fmt.Errorf("%s must be a string", k)
+		}
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", fmt.Errorf("%s must be a string", k)
+		}
+		return s, nil
+	}
+	optStr := func(k string) (string, error) {
+		raw, ok := args[k]
+		if !ok {
+			return "", nil
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return "", nil
+		}
+		if trimmed[0] != '"' {
+			return "", fmt.Errorf("%s must be a string", k)
+		}
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", fmt.Errorf("%s must be a string", k)
+		}
+		return s, nil
+	}
 	reply := func(v any, isErr bool) rpcResp {
 		b, _ := json.MarshalIndent(v, "", "  ")
 		return rpcResp{
@@ -353,6 +386,22 @@ func callTool(id json.RawMessage, name string, args map[string]json.RawMessage) 
 		}, false)
 
 	case "verify_signature":
+		preset, err := optStr("preset")
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
+		secret, err := reqStr("secret")
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
+		signature, err := reqStr("signature")
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
+		payload, err := reqStr("payload")
+		if err != nil {
+			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
+		}
 		maxAge := 300 * time.Second
 		if rawMaxAge, exists := args["max_age_sec"]; exists && len(bytes.TrimSpace(rawMaxAge)) > 0 && !bytes.Equal(bytes.TrimSpace(rawMaxAge), []byte("null")) {
 			secs, err := parseNonNegInt64Raw(rawMaxAge)
@@ -364,18 +413,28 @@ func callTool(id json.RawMessage, name string, args map[string]json.RawMessage) 
 			}
 			maxAge = time.Duration(secs) * time.Second
 		}
-		err := sig.VerifyHeader(str("preset"), str("secret"), str("signature"), []byte(str("payload")), time.Now(), maxAge)
-		if err != nil {
+		if err := sig.VerifyHeader(preset, secret, signature, []byte(payload), time.Now(), maxAge); err != nil {
 			return reply(map[string]any{"valid": false, "error": err.Error()}, true)
 		}
 		return reply(map[string]any{"valid": true}, false)
 
 	case "sign_webhook":
-		secret := str("secret")
+		preset, err := optStr("preset")
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
+		secret, err := reqStr("secret")
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
 		if strings.TrimSpace(secret) == "" {
 			return reply(map[string]any{"error": "webhook secret is required"}, true)
 		}
-		hdr, val, err := sig.SignHeader(str("preset"), secret, time.Now().Unix(), []byte(str("payload")))
+		payload, err := reqStr("payload")
+		if err != nil {
+			return reply(map[string]any{"error": err.Error()}, true)
+		}
+		hdr, val, err := sig.SignHeader(preset, secret, time.Now().Unix(), []byte(payload))
 		if err != nil {
 			return reply(map[string]any{"error": err.Error()}, true)
 		}
@@ -486,10 +545,12 @@ func parseGCSMetadataArg(raw json.RawMessage) (*filter.GCSMetadata, error) {
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var rawGCS map[string]any
-	if err := dec.Decode(&rawGCS); err != nil {
+	decoded, err := jsonpath.DecodeStrict(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid gcs_metadata: %w", err)
+	}
+	rawGCS, ok := decoded.(map[string]any)
+	if !ok {
 		return nil, fmt.Errorf("gcs_metadata must be an object")
 	}
 	if len(rawGCS) == 0 {
@@ -505,19 +566,38 @@ func parseGCSMetadataArg(raw json.RawMessage) (*filter.GCSMetadata, error) {
 		gm.Size = n
 		hasAny = true
 	}
-	if v, ok := rawGCS["content_type"].(string); ok && v != "" {
+	readStr := func(field string) (string, error) {
+		val, exists := rawGCS[field]
+		if !exists || val == nil {
+			return "", nil
+		}
+		s, ok := val.(string)
+		if !ok {
+			return "", fmt.Errorf("invalid gcs_metadata.%s: must be a string", field)
+		}
+		return s, nil
+	}
+	if v, err := readStr("content_type"); err != nil {
+		return nil, err
+	} else if v != "" {
 		gm.ContentType = v
 		hasAny = true
 	}
-	if v, ok := rawGCS["crc32c"].(string); ok && v != "" {
+	if v, err := readStr("crc32c"); err != nil {
+		return nil, err
+	} else if v != "" {
 		gm.CRC32C = v
 		hasAny = true
 	}
-	if v, ok := rawGCS["md5"].(string); ok && v != "" {
+	if v, err := readStr("md5"); err != nil {
+		return nil, err
+	} else if v != "" {
 		gm.MD5 = v
 		hasAny = true
 	}
-	if v, ok := rawGCS["hash"].(string); ok && v != "" {
+	if v, err := readStr("hash"); err != nil {
+		return nil, err
+	} else if v != "" {
 		gm.Hash = v
 		hasAny = true
 	}

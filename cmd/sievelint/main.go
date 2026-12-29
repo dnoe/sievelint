@@ -416,7 +416,7 @@ func runDedupeTest(args []string, in io.Reader, out, errOut io.Writer) int {
 func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	preset := fs.String("preset", sig.PresetSieveHook, "Signature preset: sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify")
+	preset := fs.String("preset", sig.PresetSieveHook, "Signature preset: sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify|hmac_linear|hmac_slack|hmac_svix|hmac_twilio")
 	secretFlag := fs.String("secret", "", "Webhook HMAC secret")
 	secretFile := fs.String("secret-file", "", "Path to file containing webhook HMAC secret")
 	sigHeader := fs.String("sig", "", "Signature header value")
@@ -454,7 +454,7 @@ func runVerify(args []string, in io.Reader, out, errOut io.Writer) int {
 func runSign(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	preset := fs.String("preset", sig.PresetSieveHook, "Signature preset: sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify")
+	preset := fs.String("preset", sig.PresetSieveHook, "Signature preset: sievehook|hmac_hook|hmac_stripe|hmac_github|hmac_shopify|hmac_linear|hmac_slack|hmac_svix|hmac_twilio")
 	secretFlag := fs.String("secret", "", "Webhook HMAC secret")
 	secretFile := fs.String("secret-file", "", "Path to file containing webhook HMAC secret")
 	ts := fs.Int64("ts", 0, "Unix timestamp override (0 = now)")
