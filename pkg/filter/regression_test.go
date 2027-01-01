@@ -16,7 +16,7 @@ func TestFilterDepthCap24AndRegexNonStringValue(t *testing.T) {
 		t.Fatalf("expected depth 25 rejected as nesting too deep, got %v", err)
 	}
 	if _, err := DecodeRulesJSON([]byte(wrap(24))); err == nil {
-		// Depth 24 parses JSON array cleanly, then fails decoding []Rule because element is array not object.
+		t.Fatal("expected depth 24 bare array to fail decoding []Rule, got nil")
 	} else if strings.Contains(err.Error(), "nesting too deep") {
 		t.Fatalf("expected depth 24 NOT rejected as nesting too deep, got %v", err)
 	}
